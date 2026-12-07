@@ -1,0 +1,21 @@
+{
+  "name": "blockchain-asset-registry",
+  "version": "1.0.0",
+  "description": "Decentralized Digital Asset Management System on Ethereum Sepolia (R1-R14)",
+  "scripts": {
+    "compile": "hardhat compile",
+    "test": "hardhat test",
+    "setup-demo": "node scripts/setup-demo.js",
+    "verify": "node scripts/verify.js",
+    "frontend:dev": "npm --prefix frontend run dev",
+    "frontend:build": "npm --prefix frontend run build"
+  },
+  "devDependencies": {
+    "@nomicfoundation/hardhat-toolbox": "^5.0.0",
+    "hardhat": "^2.22.17"
+  },
+  "dependencies": {
+    "dotenv": "^16.4.7",
+    "ethers": "^6.13.5"
+  }
+}

@@ -1,0 +1,11 @@
+node_modules/
+.env
+frontend/.env
+frontend/node_modules/
+frontend/dist/
+cache/
+artifacts/
+typechain-types/
+coverage/
+users.json
+*.log
