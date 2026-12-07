@@ -1,25 +1,18 @@
-# System Zarządzania Cyfrowymi Aktywami (Ścieżka B — Ethereum Sepolia)
+# System Zarządzania Cyfrowymi Aktywami (Ethereum Sepolia)
 
-Kompletny system zarządzania cyfrowymi aktywami (np. biletami na wydarzenia) spełniający wszystkie wymagania **R1–R14** (poziom **5.0**) w oparciu o publiczny blockchain **Ethereum Sepolia (Chain ID: `11155111`)**.
+Aplikacja zdecentralizowana (Ścieżka B — publiczny blockchain Ethereum Sepolia, Chain ID `11155111`) spełniająca wymagania **R1–R14** bez użycia centralnej bazy danych.
 
----
+## Architektura i kluczowe rozwiązania
+- **Smart Contract (`contracts/AssetRegistry.sol`)**: przechowuje aktualny stan aktywów (`uuid`, `owner`, `status`: `ACTIVE` / `REDEEMED`) oraz pełną, chronologiczną historię operacji (`getAssetHistory(uuid)`), dzięki czemu odczyt historii wymaga tylko 1 wywołania RPC niezależnie od liczby bloków na Sepolii (R9).
+- **Izolacja kluczy prywatnych (R7 / T7)**: skrypt administratora (`scripts/setup-demo.js`) operuje wyłącznie na publicznych adresach z `recipients.json`. Każdy użytkownik (Alice, Bob, Charlie) generuje swój klucz prywatny lokalnie we własnym profilu/oknie przeglądarki.
+- **Odporność na awarię RPC (R12)**: pełne przełączanie odczytów i zapisów między `RPC_PRIMARY` (Alchemy) a `RPC_SECONDARY` (QuickNode).
+- **Weryfikacja finalizacji na Sepolii (T14)**: odczyt stanu kontraktu z parametrem `blockTag: "finalized"` z obu węzłów RPC wraz z weryfikacją warunku `txBlock <= finalizedBlockNumber` oraz wyświetleniem hasha sfinalizowanego bloku.
 
-## Architektura i podział odpowiedzialności (Ścieżka B)
-
-- **Smart Contract ([contracts/AssetRegistry.sol](contracts/AssetRegistry.sol))**:
-  - Przechowuje kanoniczny stan aktywów (`uuid`, `owner`, `status: ACTIVE | REDEEMED`).
-  - Wymusza reguły uprawnień: `issue()` tylko dla `admin` (deployer), `transfer()` i `redeem()` wyłącznie dla aktualnego `owner` oraz gdy `status == ACTIVE`.
-  - Emituje zdarzenia (`AssetIssued`, `AssetTransferred`, `AssetRedeemed`) tworzące niemodyfikowalny dziennik operacji (R9).
-- **Aplikacja webowa (`frontend/`, React + Vite + TypeScript + ethers.js v6)**:
-  - **Zero centralnej bazy danych (R11)** — cały stan oraz historia zdarzeń (`queryFilter`) są czytane bezpośrednio z kontraktu przez RPC.
-  - **Klucze po stronie klienta (R7)** — klucze prywatne użytkowników (`Alice`, `Bob`, `Charlie`) są przechowywane wyłącznie lokalnie w `localStorage` przeglądarki.
-  - **Odporność na awarię RPC (R12)** — przełącznik *„Symuluj awarię RPC #1”* blokuje `RPC_PRIMARY` i kieruje wszystkie odczyty oraz zapisy przez `RPC_SECONDARY`.
-  - **Panel testów niskopoziomowych (T7, T8, T13, T14)** — wysyłka transakcji bez podpisu/z cudzym podpisem, generator i ponowna wysyłka surowego `Raw TX hex` (replay), generator konfliktu dwóch transakcji z tym samym `nonce` wysyłanych równolegle (`Promise.all`) przez `RPC_PRIMARY` i `RPC_SECONDARY`.
-- **Niezależny skrypt weryfikujący ([scripts/verify.js](scripts/verify.js))**:
-  - Łączy się bezpośrednio z `RPC_SECONDARY` (bez udziału frontendu) i odczytuje właściciela, status, pełną historię zdarzeń oraz numer najnowszego bloku (Test T10).
-- **Warstwa infrastruktury (Ethereum Sepolia)**:
-  - Zapewnia replikację stanu między niezależnymi dostawcami RPC (R11), deterministyczne rozstrzyganie konfliktujących operacji o tym samym `nonce` (R13) oraz zbieżność do jednego kanonicznego stanu po finalizacji bloku (R14).
-
+## Szybki start
+1. Zainstaluj zależności:
+   ```bash
+   npm install
+   npm --prefix frontend install
 ---
 
 ## Struktura projektu

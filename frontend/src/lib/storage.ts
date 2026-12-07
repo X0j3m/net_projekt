@@ -1,112 +1,106 @@
 import { ethers } from "ethers";
-import type { LocalUser, NetworkConfig } from "../types";
+import { RoleName, StoredUserWallet } from "../types";
 
-export const USERS_STORAGE_KEY = "asset_registry_users_v1";
-export const ADMIN_KEY_STORAGE_KEY = "asset_registry_admin_key_v1";
-export const CONFIG_OVERRIDE_STORAGE_KEY = "asset_registry_config_override_v1";
+const ADMIN_KEY_STORAGE = "asset_registry_admin_pk_v2";
+const USER_WALLETS_STORAGE = "asset_registry_user_wallets_v2";
+const PUBLIC_DIRECTORY_STORAGE = "asset_registry_public_dir_v2";
 
-export function loadUsersFromStorage(): LocalUser[] {
-  try {
-    const raw = localStorage.getItem(USERS_STORAGE_KEY);
-    if (!raw) return [];
-    const parsed = JSON.parse(raw);
-    if (Array.isArray(parsed)) {
-      return parsed.filter(
-        (u) => u && typeof u.name === "string" && typeof u.address === "string" && typeof u.privateKey === "string"
-      );
-    }
-    if (parsed && Array.isArray(parsed.users)) {
-      return parsed.users;
-    }
-    return [];
-  } catch {
-    return [];
-  }
+// Domyślne publiczne adresy z recipients.json (Admin zna wyłącznie adresy publiczne, nigdy klucze!)
+const DEFAULT_PUBLIC_DIRECTORY: Record<Exclude<RoleName, "Admin">, string> = {
+  Alice: "0x946593A695c859faF7dB04bb2C5c337F75A245d0",
+  Bob: "0x16D2ACa0ED7A4bdC0667e11895b69e3E28ED5432",
+  Charlie: "0x2bFa25be4722c48Ef53aC63831E92F2b31FC39C7",
+};
+
+export function getAdminPrivateKey(): string {
+  return localStorage.getItem(ADMIN_KEY_STORAGE) || "";
 }
 
-export function saveUsersToStorage(users: LocalUser[]): void {
-  localStorage.setItem(USERS_STORAGE_KEY, JSON.stringify(users));
-}
-
-export function generateLocalUsers(): LocalUser[] {
-  const names: Array<"Alice" | "Bob" | "Charlie"> = ["Alice", "Bob", "Charlie"];
-  const generated = names.map((name) => {
-    const wallet = ethers.Wallet.createRandom();
-    return {
-      name,
-      address: wallet.address,
-      privateKey: wallet.privateKey,
-    };
-  });
-  saveUsersToStorage(generated);
-  return generated;
-}
-
-export function parseUsersJsonFile(jsonText: string): LocalUser[] {
-  const parsed = JSON.parse(jsonText);
-  const list = Array.isArray(parsed) ? parsed : parsed?.users;
-  if (!Array.isArray(list)) {
-    throw new Error("Nieprawidłowy format pliku users.json (oczekiwano tablicy users).");
-  }
-  const normalized: LocalUser[] = list.map((item) => {
-    if (!item.name || !item.privateKey) {
-      throw new Error("Każdy użytkownik w users.json musi posiadać pola name oraz privateKey.");
-    }
-    const wallet = new ethers.Wallet(item.privateKey);
-    return {
-      name: item.name,
-      address: wallet.address,
-      privateKey: wallet.privateKey,
-    };
-  });
-  return normalized;
-}
-
-export function loadAdminKeyFromStorage(): string {
-  return localStorage.getItem(ADMIN_KEY_STORAGE_KEY) || "";
-}
-
-export function saveAdminKeyToStorage(key: string): void {
-  if (!key.trim()) {
-    localStorage.removeItem(ADMIN_KEY_STORAGE_KEY);
+export function setAdminPrivateKey(pk: string): void {
+  const trimmed = pk.trim();
+  if (!trimmed) {
+    localStorage.removeItem(ADMIN_KEY_STORAGE);
   } else {
-    localStorage.setItem(ADMIN_KEY_STORAGE_KEY, key.trim());
+    localStorage.setItem(ADMIN_KEY_STORAGE, trimmed);
   }
 }
 
-export function getDefaultConfig(): NetworkConfig {
-  return {
-    rpcPrimary: import.meta.env.VITE_RPC_PRIMARY || "",
-    rpcSecondary: import.meta.env.VITE_RPC_SECONDARY || "",
-    contractAddress: import.meta.env.VITE_CONTRACT_ADDRESS || "",
-    deployBlock: Number(import.meta.env.VITE_DEPLOY_BLOCK || "0") || 0,
-    chainId: Number(import.meta.env.VITE_CHAIN_ID || "11155111") || 11155111,
-  };
-}
-
-export function loadNetworkConfig(): NetworkConfig {
-  const base = getDefaultConfig();
+export function getStoredUserWallets(): Partial<Record<Exclude<RoleName, "Admin">, StoredUserWallet>> {
   try {
-    const raw = localStorage.getItem(CONFIG_OVERRIDE_STORAGE_KEY);
-    if (!raw) return base;
-    const override = JSON.parse(raw);
-    return {
-      rpcPrimary: override.rpcPrimary || base.rpcPrimary,
-      rpcSecondary: override.rpcSecondary || base.rpcSecondary,
-      contractAddress: override.contractAddress || base.contractAddress,
-      deployBlock:
-        typeof override.deployBlock === "number" ? override.deployBlock : base.deployBlock,
-      chainId: typeof override.chainId === "number" ? override.chainId : base.chainId,
-    };
+    const raw = localStorage.getItem(USER_WALLETS_STORAGE);
+    if (!raw) return {};
+    return JSON.parse(raw);
   } catch {
-    return base;
+    return {};
   }
 }
 
-export function saveNetworkConfigOverride(config: NetworkConfig): void {
-  localStorage.setItem(CONFIG_OVERRIDE_STORAGE_KEY, JSON.stringify(config));
+export function saveSingleUserWallet(wallet: StoredUserWallet): void {
+  const current = getStoredUserWallets();
+  current[wallet.name] = wallet;
+  localStorage.setItem(USER_WALLETS_STORAGE, JSON.stringify(current));
+  savePublicAddress(wallet.name, wallet.address);
 }
 
-export function clearNetworkConfigOverride(): void {
-  localStorage.removeItem(CONFIG_OVERRIDE_STORAGE_KEY);
+export function removeUserWallet(name: Exclude<RoleName, "Admin">): void {
+  const current = getStoredUserWallets();
+  delete current[name];
+  localStorage.setItem(USER_WALLETS_STORAGE, JSON.stringify(current));
+}
+
+export function generateLocalUserWallet(name: Exclude<RoleName, "Admin">): StoredUserWallet {
+  const randomWallet = ethers.Wallet.createRandom();
+  const entry: StoredUserWallet = {
+    name,
+    address: randomWallet.address,
+    privateKey: randomWallet.privateKey,
+  };
+  saveSingleUserWallet(entry);
+  return entry;
+}
+
+export function getPublicDirectory(): Record<Exclude<RoleName, "Admin">, string> {
+  try {
+    const raw = localStorage.getItem(PUBLIC_DIRECTORY_STORAGE);
+    const saved = raw ? JSON.parse(raw) : {};
+    return { ...DEFAULT_PUBLIC_DIRECTORY, ...saved };
+  } catch {
+    return { ...DEFAULT_PUBLIC_DIRECTORY };
+  }
+}
+
+export function savePublicAddress(name: Exclude<RoleName, "Admin">, address: string): void {
+  if (!ethers.isAddress(address)) return;
+  const dir = getPublicDirectory();
+  dir[name] = ethers.getAddress(address);
+  localStorage.setItem(PUBLIC_DIRECTORY_STORAGE, JSON.stringify(dir));
+}
+
+export function clearAllLocalStorageKeys(): void {
+  localStorage.removeItem(ADMIN_KEY_STORAGE);
+  localStorage.removeItem(USER_WALLETS_STORAGE);
+}
+
+export function inspectLocalStorageSecuritySnapshot(): string {
+  const adminPk = getAdminPrivateKey();
+  const userWallets = getStoredUserWallets();
+  const userNamesWithKeys = Object.keys(userWallets);
+
+  return JSON.stringify(
+    {
+      adminPrivateKeyPresent: Boolean(adminPk),
+      adminPrivateKeyPreview: adminPk ? `${adminPk.slice(0, 10)}...${adminPk.slice(-6)}` : null,
+      userPrivateKeysStoredInThisBrowser: userNamesWithKeys,
+      securityAssertionT7:
+        userNamesWithKeys.length === 0
+          ? "POTWIERDZONE (R7/T7): W tej instancji przeglądarki (Admin) nie ma ŻADNYCH kluczy prywatnych Alice, Boba ani Charliego."
+          : `UWAGA: W tej przeglądarce załadowano lokalne klucze użytkowników: ${userNamesWithKeys.join(", ")}. Aby pokazać izolację Admina (T7), użyj osobnego profilu/okna Incognito dla użytkowników.`,
+      rawStorageEntries: {
+        [ADMIN_KEY_STORAGE]: adminPk ? "[STORED]" : "[EMPTY]",
+        [USER_WALLETS_STORAGE]: userWallets,
+      },
+    },
+    null,
+    2
+  );
 }

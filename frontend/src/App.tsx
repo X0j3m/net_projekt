@@ -1,1493 +1,814 @@
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useEffect, useState } from "react";
 import { ethers } from "ethers";
 import {
-  ASSET_REGISTRY_ABI,
-  buildUnsignedTransferRawTx,
-  createProvider,
-  executeConflictPair,
-  getActiveRpcInfo,
-  parseEthersError,
-  prepareConflictTransactions,
-  readAllContractAssets,
-  readAssetAndHistory,
-  readAssetSnapshotFromRpc,
-  signRawTransferTx,
-} from "./lib/blockchain";
-import {
-  clearNetworkConfigOverride,
-  generateLocalUsers,
-  loadAdminKeyFromStorage,
-  loadNetworkConfig,
-  loadUsersFromStorage,
-  parseUsersJsonFile,
-  saveAdminKeyToStorage,
-  saveNetworkConfigOverride,
-  saveUsersToStorage,
-  ADMIN_KEY_STORAGE_KEY,
-  USERS_STORAGE_KEY,
-} from "./lib/storage";
-import type {
-  AssetHistoryEvent,
-  AssetState,
-  ConflictExecutionResult,
-  ConflictPreparedPair,
-  LocalUser,
-  MultiRpcSnapshot,
-  NetworkConfig,
-  OperationResult,
-  RegistryAssetItem,
+  AssetDetails,
+  AssetStatus,
+  FinalizedComparisonResult,
+  OperationBanner,
   RoleName,
+  StoredUserWallet,
 } from "./types";
+import {
+  clearAllLocalStorageKeys,
+  generateLocalUserWallet,
+  getAdminPrivateKey,
+  getPublicDirectory,
+  getStoredUserWallets,
+  inspectLocalStorageSecuritySnapshot,
+  removeUserWallet,
+  savePublicAddress,
+  saveSingleUserWallet,
+  setAdminPrivateKey,
+} from "./lib/storage";
+import {
+  buildAndBroadcastUnsignedTransfer,
+  checkFinalizedConsensusT14,
+  CONTRACT_ADDRESS,
+  createAndSendSignedRawTransfer,
+  executeConflictRaceT13,
+  executeIssue,
+  executeRedeem,
+  executeTransfer,
+  extractReadableError,
+  fetchAllAssetsSummary,
+  fetchAssetDetails,
+  getActiveProvider,
+  replaySignedRawTransaction,
+} from "./lib/blockchain";
 
-function shortenAddr(addr: string) {
-  if (!addr || addr.length < 12) return addr;
-  return `${addr.slice(0, 8)}...${addr.slice(-6)}`;
-}
+const USER_ROLES: Array<Exclude<RoleName, "Admin">> = ["Alice", "Bob", "Charlie"];
 
-export default function App() {
-  const [config, setConfig] = useState<NetworkConfig>(() => loadNetworkConfig());
-  const [showConfigEditor, setShowConfigEditor] = useState(false);
-
-  const [users, setUsers] = useState<LocalUser[]>(() => loadUsersFromStorage());
-  const [adminKey, setAdminKey] = useState<string>(() => loadAdminKeyFromStorage());
+export function App() {
   const [activeRole, setActiveRole] = useState<RoleName>("Admin");
-  const [showLocalStorageModal, setShowLocalStorageModal] = useState(false);
+  const [adminPkInput, setAdminPkInput] = useState<string>(() => getAdminPrivateKey());
+  const [userWallets, setUserWallets] = useState<Partial<Record<Exclude<RoleName, "Admin">, StoredUserWallet>>>(() =>
+    getStoredUserWallets()
+  );
+  const [publicDir, setPublicDir] = useState<Record<Exclude<RoleName, "Admin">, string>>(() => getPublicDirectory());
+  const [balances, setBalances] = useState<Record<RoleName, string>>({
+    Admin: "...",
+    Alice: "...",
+    Bob: "...",
+    Charlie: "...",
+  });
 
-  const [simulateOutage, setSimulateOutage] = useState(false);
-  const [balances, setBalances] = useState<Record<string, string>>({});
-  const [adminAddressOnChain, setAdminAddressOnChain] = useState<string>("");
+  const [simulateRpcFailure, setSimulateRpcFailure] = useState<boolean>(false);
+  const [banner, setBanner] = useState<OperationBanner | null>(null);
+  const [storageAuditJson, setStorageAuditJson] = useState<string | null>(null);
 
-  const [busy, setBusy] = useState(false);
-  const [lastResult, setLastResult] = useState<OperationResult | null>(null);
-
-  // Main asset operations state (R1-R6)
+  // Formularze operacji
   const [issueUuid, setIssueUuid] = useState("A1");
-  const [issueTo, setIssueTo] = useState("");
+  const [issueRecipientRole, setIssueRecipientRole] = useState<Exclude<RoleName, "Admin"> | "CUSTOM">("Alice");
+  const [issueCustomAddr, setIssueCustomAddr] = useState(publicDir.Alice);
+
   const [transferUuid, setTransferUuid] = useState("A1");
-  const [transferTo, setTransferTo] = useState("");
+  const [transferRecipientRole, setTransferRecipientRole] = useState<Exclude<RoleName, "Admin"> | "CUSTOM">("Bob");
+  const [transferCustomAddr, setTransferCustomAddr] = useState(publicDir.Bob);
+
   const [redeemUuid, setRedeemUuid] = useState("A1");
 
-  // Asset lookup & history state (R2, R9, T11)
-  const [lookupUuid, setLookupUuid] = useState("A1");
-  const [assetState, setAssetState] = useState<AssetState | null>(null);
-  const [assetHistory, setAssetHistory] = useState<AssetHistoryEvent[]>([]);
-  const [allUuids, setAllUuids] = useState<string[]>([]);
-  const [multiRpcSnapshots, setMultiRpcSnapshots] = useState<MultiRpcSnapshot[] | null>(null);
+  // Podgląd aktywa i tabela zbiorcza
+  const [inspectUuid, setInspectUuid] = useState("A1");
+  const [assetDetails, setAssetDetails] = useState<AssetDetails | null>(null);
+  const [secondaryCompareDetails, setSecondaryCompareDetails] = useState<AssetDetails | null>(null);
+  const [allAssets, setAllAssets] = useState<Array<{ uuid: string; owner: string; status: AssetStatus }>>([]);
+  const [summaryMeta, setSummaryMeta] = useState<{ block: number; rpc: string } | null>(null);
 
-  // All assets & user balance overview
-  const [allAssets, setAllAssets] = useState<RegistryAssetItem[]>([]);
-  const [allAssetsMeta, setAllAssetsMeta] = useState<{
-    blockNumber: number;
-    rpcSource: string;
-  } | null>(null);
-  const [allAssetsLoading, setAllAssetsLoading] = useState(false);
-  const [allAssetsError, setAllAssetsError] = useState<string | null>(null);
+  // Panel testów niskopoziomowych (T7, T8, T13, T14)
+  const [rawTxUuid, setRawTxUuid] = useState("A2");
+  const [rawTxRecipient, setRawTxRecipient] = useState(publicDir.Bob);
+  const [savedRawTxHex, setSavedRawTxHex] = useState("");
 
-  // Low-level tests state (T7, T8, T13, T14)
-  const [t7Uuid, setT7Uuid] = useState("A2");
-  const [t7Recipient, setT7Recipient] = useState("");
-  const [t7OtherSigner, setT7OtherSigner] = useState<"Bob" | "Charlie">("Charlie");
+  const [raceUuid, setRaceUuid] = useState("A5");
+  const [raceLog, setRaceLog] = useState<string>("");
+  const [raceTxBlock, setRaceTxBlock] = useState<number>(0);
+  const [finalizedResult, setFinalizedResult] = useState<FinalizedComparisonResult | null>(null);
 
-  const [rawUuid, setRawUuid] = useState("A2");
-  const [rawRecipient, setRawRecipient] = useState("");
-  const [rawTxHex, setRawTxHex] = useState("");
-  const [rawTxMeta, setRawTxMeta] = useState<{ nonce: number; txHash: string; from: string } | null>(
-    null
-  );
-
-  const [conflictUuid, setConflictUuid] = useState("A5");
-  const [conflictPair, setConflictPair] = useState<ConflictPreparedPair | null>(null);
-  const [conflictResult, setConflictResult] = useState<ConflictExecutionResult | null>(null);
-
-  const adminWalletAddress = useMemo(() => {
+  const adminAddress = (() => {
     try {
-      if (adminKey && /^0x[0-9a-fA-F]{64}$/.test(adminKey.trim())) {
-        return new ethers.Wallet(adminKey.trim()).address;
-      }
+      return adminPkInput ? new ethers.Wallet(adminPkInput).address : "Brak klucza Admina";
     } catch {
-      // ignore invalid key
+      return "Nieprawidłowy klucz Admina";
     }
-    return adminAddressOnChain || "";
-  }, [adminKey, adminAddressOnChain]);
+  })();
 
-  const userMap = useMemo(() => {
-    const map: Record<string, LocalUser> = {};
-    for (const u of users) {
-      map[u.name] = u;
+  const formatAddressLabel = (addr: string): string => {
+    const lower = addr.toLowerCase();
+    if (adminAddress.startsWith("0x") && adminAddress.toLowerCase() === lower) {
+      return `Admin (${addr.slice(0, 8)}...${addr.slice(-6)})`;
     }
-    return map;
-  }, [users]);
-
-  // Default recipient selections once users are loaded
-  useEffect(() => {
-    if (userMap.Alice && !issueTo) setIssueTo(userMap.Alice.address);
-    if (userMap.Bob && !transferTo) setTransferTo(userMap.Bob.address);
-    if (userMap.Bob && !t7Recipient) setT7Recipient(userMap.Bob.address);
-    if (userMap.Bob && !rawRecipient) setRawRecipient(userMap.Bob.address);
-  }, [userMap, issueTo, transferTo, t7Recipient, rawRecipient]);
-
-  const addressLabel = useCallback(
-    (addr: string | null) => {
-      if (!addr) return "-";
-      const lower = addr.toLowerCase();
-      if (adminWalletAddress && lower === adminWalletAddress.toLowerCase()) {
-        return `${addr} (Admin)`;
+    for (const role of USER_ROLES) {
+      if (publicDir[role]?.toLowerCase() === lower) {
+        return `${role} (${addr.slice(0, 8)}...${addr.slice(-6)})`;
       }
-      const found = users.find((u) => u.address.toLowerCase() === lower);
-      return found ? `${addr} (${found.name})` : addr;
-    },
-    [users, adminWalletAddress]
-  );
-
-  const ownerWithShortAddr = useCallback(
-    (addr: string) => {
-      if (!addr) return "-";
-      const lower = addr.toLowerCase();
-      const short = shortenAddr(addr);
-      if (adminWalletAddress && lower === adminWalletAddress.toLowerCase()) {
-        return `Admin (${short})`;
-      }
-      const found = users.find((u) => u.address.toLowerCase() === lower);
-      return found ? `${found.name} (${short})` : `Nieznany (${short})`;
-    },
-    [users, adminWalletAddress]
-  );
-
-  const userAssetBalances = useMemo(() => {
-    const targets: Array<"Alice" | "Bob" | "Charlie"> = ["Alice", "Bob", "Charlie"];
-    return targets.map((name) => {
-      const user = userMap[name];
-      const addrLower = user?.address?.toLowerCase() || "";
-      const owned = addrLower
-        ? allAssets.filter((asset) => asset.owner.toLowerCase() === addrLower)
-        : [];
-      const activeCount = owned.filter((asset) => asset.status === "ACTIVE").length;
-      return {
-        name,
-        address: user?.address || "",
-        totalCount: owned.length,
-        activeCount,
-      };
-    });
-  }, [userMap, allAssets]);
-
-  const getActivePrivateKey = useCallback((): string => {
-    if (activeRole === "Admin") {
-      if (!adminKey.trim()) {
-        throw new Error("Brak klucza prywatnego Admina w localStorage. Wprowadź klucz w panelu Admina.");
-      }
-      return adminKey.trim();
     }
-    const u = userMap[activeRole];
-    if (!u) {
-      throw new Error(`Brak klucza dla ${activeRole}. Wczytaj users.json lub wygeneruj użytkowników.`);
-    }
-    return u.privateKey;
-  }, [activeRole, adminKey, userMap]);
-
-  const recordResult = (res: Omit<OperationResult, "timestamp">) => {
-    setLastResult({
-      ...res,
-      timestamp: new Date().toLocaleTimeString("pl-PL"),
-    });
+    return `${addr.slice(0, 10)}...${addr.slice(-6)}`;
   };
 
-  const refreshBalances = useCallback(async () => {
-    try {
-      const rpcInfo = getActiveRpcInfo(config, simulateOutage);
-      const provider = createProvider(rpcInfo.url, config.chainId);
-      const entries: Array<[string, string]> = [];
-      if (adminWalletAddress) entries.push(["Admin", adminWalletAddress]);
-      for (const u of users) entries.push([u.name, u.address]);
-
-      const fetched = await Promise.all(
-        entries.map(async ([role, addr]) => {
-          try {
-            const bal = await provider.getBalance(addr);
-            return [role, Number(ethers.formatEther(bal)).toFixed(5)] as const;
-          } catch {
-            return [role, "err"] as const;
-          }
-        })
-      );
-      setBalances(Object.fromEntries(fetched));
-    } catch {
-      // ignore if RPC unconfigured
-    }
-  }, [config, simulateOutage, users, adminWalletAddress]);
-
-  const handleLookupAsset = useCallback(
-    async (targetUuid?: string) => {
-      const id = (targetUuid ?? lookupUuid).trim();
-      if (!id) return;
-      if (!config.contractAddress) {
-        recordResult({
-          status: "REJECTED / FAILED",
-          action: "Odczyt aktywa",
-          message: "Brak adresu kontraktu (CONTRACT_ADDRESS). Uruchom najpierw scripts/setup-demo.js.",
-        });
-        return;
-      }
-      setBusy(true);
-      try {
-        const data = await readAssetAndHistory(config, id, simulateOutage);
-        setAssetState(data.state);
-        setAssetHistory(data.history);
-        setAllUuids(data.allUuids);
-        setAdminAddressOnChain(data.adminAddress);
-        setLookupUuid(id);
-      } catch (err) {
-        recordResult({
-          status: "REJECTED / FAILED",
-          action: `Odczyt aktywa (${id})`,
-          message: parseEthersError(err),
-        });
-      } finally {
-        setBusy(false);
-      }
-    },
-    [config, lookupUuid, simulateOutage]
-  );
-
-  const refreshAllAssets = useCallback(async () => {
-    if (!config.contractAddress) {
-      setAllAssets([]);
-      setAllAssetsMeta(null);
-      setAllAssetsError("Brak adresu kontraktu (CONTRACT_ADDRESS).");
-      return;
-    }
-    setAllAssetsLoading(true);
-    setAllAssetsError(null);
-    try {
-      const snapshot = await readAllContractAssets(config, simulateOutage);
-      setAllAssets(snapshot.assets);
-      setAllAssetsMeta({
-        blockNumber: snapshot.blockNumber,
-        rpcSource: snapshot.rpcSource,
-      });
-      setAllUuids(snapshot.assets.map((a) => a.uuid));
-    } catch (err) {
-      setAllAssetsError(parseEthersError(err));
-    } finally {
-      setAllAssetsLoading(false);
-    }
-  }, [config, simulateOutage]);
-
-  useEffect(() => {
-    refreshBalances();
-  }, [refreshBalances]);
-
-  useEffect(() => {
-    if (config.contractAddress && (config.rpcPrimary || config.rpcSecondary)) {
-      handleLookupAsset("A1");
-      refreshAllAssets();
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [config.contractAddress, simulateOutage]);
-
-  const executeContractWrite = async (
-    actionLabel: string,
-    uuidForRefresh: string,
-    invoke: (contract: ethers.Contract) => Promise<ethers.ContractTransactionResponse>
+  const showBanner = (
+    status: OperationBanner["status"],
+    title: string,
+    message: string,
+    txHash?: string,
+    rpcUsed?: string
   ) => {
-    setBusy(true);
-    let rpcLabel = "";
-    try {
-      if (!config.contractAddress) {
-        throw new Error("Brak adresu kontraktu. Uruchom scripts/setup-demo.js.");
-      }
-      const pk = getActivePrivateKey();
-      const rpcInfo = getActiveRpcInfo(config, simulateOutage);
-      rpcLabel = `${rpcInfo.label} (${rpcInfo.url})`;
-      const provider = createProvider(rpcInfo.url, config.chainId);
-      const wallet = new ethers.Wallet(pk, provider);
-      const contract = new ethers.Contract(config.contractAddress, ASSET_REGISTRY_ABI, wallet);
+    setBanner({
+      status,
+      title,
+      message,
+      txHash,
+      rpcUsed,
+      timestamp: new Date().toLocaleTimeString(),
+    });
+  };
 
-      const tx = await invoke(contract);
-      const receipt = await tx.wait();
-      if (!receipt || receipt.status !== 1) {
-        recordResult({
-          status: "REJECTED / FAILED",
-          action: actionLabel,
-          message: "Transakcja została odrzucona na blockchainie (status=0).",
-          txHash: tx.hash,
-          blockNumber: receipt?.blockNumber,
-          rpcUsed: rpcLabel,
-        });
-      } else {
-        recordResult({
-          status: "SUCCESS",
-          action: actionLabel,
-          message: `Operacja potwierdzona przez sieć Sepolia (wykonawca: ${activeRole}).`,
-          txHash: tx.hash,
-          blockNumber: receipt.blockNumber,
-          rpcUsed: rpcLabel,
-        });
+  const refreshBalancesAndSummary = async () => {
+    try {
+      const { provider } = getActiveProvider(simulateRpcFailure);
+      const nextBalances: Record<RoleName, string> = {
+        Admin: "0.00000",
+        Alice: "0.00000",
+        Bob: "0.00000",
+        Charlie: "0.00000",
+      };
+
+      if (adminAddress.startsWith("0x")) {
+        const bal = await provider.getBalance(adminAddress);
+        nextBalances.Admin = Number(ethers.formatEther(bal)).toFixed(5);
       }
-      await refreshBalances();
-      await refreshAllAssets();
-      if (uuidForRefresh) {
-        await handleLookupAsset(uuidForRefresh);
+
+      for (const role of USER_ROLES) {
+        const addr = userWallets[role]?.address || publicDir[role];
+        if (ethers.isAddress(addr)) {
+          const bal = await provider.getBalance(addr);
+          nextBalances[role] = Number(ethers.formatEther(bal)).toFixed(5);
+        }
       }
+      setBalances(nextBalances);
+
+      const summary = await fetchAllAssetsSummary(simulateRpcFailure);
+      setAllAssets(summary.assets);
+      setSummaryMeta({ block: summary.blockNumber, rpc: summary.rpcLabel });
     } catch (err) {
-      recordResult({
-        status: "REJECTED / FAILED",
-        action: actionLabel,
-        message: parseEthersError(err),
-        rpcUsed: rpcLabel || undefined,
-      });
-      if (uuidForRefresh) {
-        await handleLookupAsset(uuidForRefresh);
-      }
-    } finally {
-      setBusy(false);
+      console.error("Błąd odświeżania sald:", err);
     }
   };
 
-  const handleImportUsersFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+  useEffect(() => {
+    refreshBalancesAndSummary();
+  }, [simulateRpcFailure, adminPkInput, userWallets, publicDir]);
+
+  useEffect(() => {
+    if (issueRecipientRole !== "CUSTOM") {
+      setIssueCustomAddr(publicDir[issueRecipientRole]);
+    }
+  }, [issueRecipientRole, publicDir]);
+
+  useEffect(() => {
+    if (transferRecipientRole !== "CUSTOM") {
+      setTransferCustomAddr(publicDir[transferRecipientRole]);
+    }
+  }, [transferRecipientRole, publicDir]);
+
+  const handleSaveAdminKey = (val: string) => {
+    setAdminPkInput(val);
+    setAdminPrivateKey(val);
+  };
+
+  const handleGenerateLocalWallet = (role: Exclude<RoleName, "Admin">) => {
+    const created = generateLocalUserWallet(role);
+    setUserWallets(getStoredUserWallets());
+    setPublicDir(getPublicDirectory());
+    showBanner(
+      "SUCCESS",
+      `Wygenerowano lokalny klucz dla ${role} (R7)`,
+      `Adres: ${created.address}. Pobierz plik portfela (${role.toLowerCase()}-wallet.json), aby przekazać Adminowi wyłącznie adres publiczny.`
+    );
+  };
+
+  const handleDownloadWalletFile = (role: Exclude<RoleName, "Admin">) => {
+    const w = userWallets[role];
+    if (!w) return;
+    const blob = new Blob([JSON.stringify(w, null, 2)], { type: "application/json" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `${role.toLowerCase()}-wallet.json`;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
+  const handleImportSingleWalletFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
     try {
       const text = await file.text();
-      const parsed = parseUsersJsonFile(text);
-      saveUsersToStorage(parsed);
-      setUsers(parsed);
-      recordResult({
-        status: "SUCCESS",
-        action: "Import users.json",
-        message: `Wczytano ${parsed.length} użytkowników (${parsed.map((u) => u.name).join(", ")}) do localStorage.`,
-      });
+      const parsed = JSON.parse(text);
+      if (!parsed.name || !parsed.address || !parsed.privateKey || !USER_ROLES.includes(parsed.name)) {
+        throw new Error("Nieprawidłowy format pojedynczego pliku portfela użytkownika (oczekiwano pól: name, address, privateKey).");
+      }
+      saveSingleUserWallet(parsed as StoredUserWallet);
+      setUserWallets(getStoredUserWallets());
+      setPublicDir(getPublicDirectory());
+      showBanner("SUCCESS", `Zaimportowano portfel użytkownika ${parsed.name}`, `Adres: ${parsed.address}`);
     } catch (err) {
-      recordResult({
-        status: "REJECTED / FAILED",
-        action: "Import users.json",
-        message: parseEthersError(err),
-      });
+      showBanner("REJECTED / FAILED", "Błąd importu pliku portfela", extractReadableError(err));
     } finally {
       e.target.value = "";
     }
   };
 
-  const handleGenerateLocalUsers = () => {
-    const generated = generateLocalUsers();
-    setUsers(generated);
-    recordResult({
-      status: "SUCCESS",
-      action: "Generowanie lokalnych użytkowników",
-      message: "Wygenerowano nowe pary kluczy dla Alice, Bob, Charlie w localStorage (pamiętaj o zasileniu ich ETH na Sepolii!).",
-    });
+  const getActiveSignerPrivateKey = (): string => {
+    if (activeRole === "Admin") {
+      if (!adminPkInput) throw new Error("Brak klucza prywatnego Admina w tym oknie przeglądarki.");
+      return adminPkInput;
+    }
+    const w = userWallets[activeRole];
+    if (!w?.privateKey) {
+      throw new Error(
+        `Brak klucza prywatnego dla ${activeRole} w tej przeglądarce (R7/T7: klucze użytkowników są odizolowane od Admina). Wczytaj ${activeRole.toLowerCase()}-wallet.json w oknie użytkownika.`
+      );
+    }
+    return w.privateKey;
   };
 
-  const handleCompareBothRpcs = async () => {
-    const id = lookupUuid.trim();
-    if (!id || !config.contractAddress) return;
-    setBusy(true);
+  const handleIssue = async (e: React.FormEvent) => {
+    e.preventDefault();
     try {
-      const [primary, secondary] = await Promise.all([
-        simulateOutage
-          ? Promise.resolve<MultiRpcSnapshot>({
-              sourceLabel: "RPC #1 (Primary)",
-              rpcUrl: config.rpcPrimary,
-              ok: false,
-              error: "Symulacja awarii RPC #1 jest włączona (połączenie zablokowane).",
-            })
-          : readAssetSnapshotFromRpc(
-              config.rpcPrimary,
-              "RPC #1 (Primary)",
-              config.contractAddress,
-              id,
-              config.chainId
-            ),
-        readAssetSnapshotFromRpc(
-          config.rpcSecondary,
-          "RPC #2 (Secondary)",
-          config.contractAddress,
-          id,
-          config.chainId
-        ),
+      const pk = getActiveSignerPrivateKey();
+      showBanner("PENDING", `Wysyłanie ISSUE (${issueUuid})...`, "Oczekiwanie na potwierdzenie bloku na Sepolii...");
+      const res = await executeIssue(pk, issueUuid, issueCustomAddr, simulateRpcFailure);
+      showBanner(
+        "SUCCESS",
+        `ISSUE (${issueUuid})`,
+        `Utworzono aktywo ${issueUuid} dla ${formatAddressLabel(issueCustomAddr)} w bloku #${res.blockNumber}.`,
+        res.txHash,
+        res.rpcLabel
+      );
+      setInspectUuid(issueUuid);
+      await handleInspectAsset(issueUuid);
+      await refreshBalancesAndSummary();
+    } catch (err) {
+      showBanner("REJECTED / FAILED", `ISSUE (${issueUuid})`, extractReadableError(err));
+    }
+  };
+
+  const handleTransfer = async (e: React.FormEvent) => {
+    e.preventDefault();
+    try {
+      const pk = getActiveSignerPrivateKey();
+      showBanner("PENDING", `Wysyłanie TRANSFER (${transferUuid})...`, "Oczekiwanie na potwierdzenie bloku...");
+      const res = await executeTransfer(pk, transferUuid, transferCustomAddr, simulateRpcFailure);
+      showBanner(
+        "SUCCESS",
+        `TRANSFER (${transferUuid})`,
+        `Przekazano aktywo ${transferUuid} do ${formatAddressLabel(transferCustomAddr)} w bloku #${res.blockNumber}.`,
+        res.txHash,
+        res.rpcLabel
+      );
+      setInspectUuid(transferUuid);
+      await handleInspectAsset(transferUuid);
+      await refreshBalancesAndSummary();
+    } catch (err) {
+      showBanner("REJECTED / FAILED", `TRANSFER (${transferUuid})`, extractReadableError(err));
+    }
+  };
+
+  const handleRedeem = async (e: React.FormEvent) => {
+    e.preventDefault();
+    try {
+      const pk = getActiveSignerPrivateKey();
+      showBanner("PENDING", `Wysyłanie REDEEM (${redeemUuid})...`, "Oczekiwanie na potwierdzenie bloku...");
+      const res = await executeRedeem(pk, redeemUuid, simulateRpcFailure);
+      showBanner(
+        "SUCCESS",
+        `REDEEM (${redeemUuid})`,
+        `Aktywo ${redeemUuid} oznaczone jako REDEEMED w bloku #${res.blockNumber}.`,
+        res.txHash,
+        res.rpcLabel
+      );
+      setInspectUuid(redeemUuid);
+      await handleInspectAsset(redeemUuid);
+      await refreshBalancesAndSummary();
+    } catch (err) {
+      showBanner("REJECTED / FAILED", `REDEEM (${redeemUuid})`, extractReadableError(err));
+    }
+  };
+
+  const handleInspectAsset = async (targetUuid = inspectUuid) => {
+    try {
+      setSecondaryCompareDetails(null);
+      const details = await fetchAssetDetails(targetUuid.trim(), simulateRpcFailure, false);
+      setAssetDetails(details);
+    } catch (err) {
+      setAssetDetails(null);
+      showBanner("REJECTED / FAILED", `Odczyt aktywa (${targetUuid})`, extractReadableError(err));
+    }
+  };
+
+  const handleCompareBothRpcsT11 = async () => {
+    try {
+      const [primaryRes, secondaryRes] = await Promise.all([
+        fetchAssetDetails(inspectUuid.trim(), false, false),
+        fetchAssetDetails(inspectUuid.trim(), false, true),
       ]);
-      setMultiRpcSnapshots([primary, secondary]);
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  // T7: Unauthorized transfer WITHOUT Alice's valid signature (unsigned / zeroed signature raw tx)
-  const handleT7UnsignedTransfer = async () => {
-    setBusy(true);
-    try {
-      const target = t7Recipient.trim();
-      if (!ethers.isAddress(target)) throw new Error("Nieprawidłowy adres odbiorcy.");
-      const rpcInfo = getActiveRpcInfo(config, simulateOutage);
-      const provider = createProvider(rpcInfo.url, config.chainId);
-      const badRawTx = await buildUnsignedTransferRawTx({
-        config,
-        uuid: t7Uuid.trim(),
-        to: target,
-        simulatePrimaryOutage: simulateOutage,
-      });
-      const hash = (await provider.send("eth_sendRawTransaction", [badRawTx])) as string;
-      recordResult({
-        status: "SUCCESS",
-        action: "T7: Transfer bez podpisu",
-        message: "Nieoczekiwanie zaakceptowano.",
-        txHash: hash,
-        rpcUsed: rpcInfo.label,
-      });
+      setAssetDetails(primaryRes);
+      setSecondaryCompareDetails(secondaryRes);
+      const match =
+        primaryRes.owner.toLowerCase() === secondaryRes.owner.toLowerCase() &&
+        primaryRes.status === secondaryRes.status;
+      showBanner(
+        match ? "SUCCESS" : "REJECTED / FAILED",
+        `Porównanie RPC #1 i RPC #2 dla ${inspectUuid} (T11)`,
+        match
+          ? `Spójny stan na obu węzłach: Właściciel=${formatAddressLabel(primaryRes.owner)}, Status=${primaryRes.status}.`
+          : "Wykryto rozbieżność między RPC #1 a RPC #2!"
+      );
     } catch (err) {
-      recordResult({
-        status: "REJECTED / FAILED",
-        action: `T7: Transfer bez podpisu Alice (${t7Uuid})`,
-        message: `Odrzucono przez węzeł RPC (brak prawidłowego podpisu ECDSA): ${parseEthersError(err)}`,
-      });
-      await handleLookupAsset(t7Uuid.trim());
-    } finally {
-      setBusy(false);
+      showBanner("REJECTED / FAILED", "Błąd porównania RPC (T11)", extractReadableError(err));
     }
   };
 
-  // T7: Transfer signed with another user's private key (Bob or Charlie)
-  const handleT7WrongSignerTransfer = async () => {
-    setBusy(true);
+  // Test T7: Wysyłka bez podpisu
+  const handleTestUnsignedT7 = async () => {
     try {
-      const other = userMap[t7OtherSigner];
-      if (!other) throw new Error(`Brak klucza dla ${t7OtherSigner}.`);
-      const target = t7Recipient.trim();
-      if (!ethers.isAddress(target)) throw new Error("Nieprawidłowy adres odbiorcy.");
-
-      const rpcInfo = getActiveRpcInfo(config, simulateOutage);
-      const provider = createProvider(rpcInfo.url, config.chainId);
-      const wallet = new ethers.Wallet(other.privateKey, provider);
-      const contract = new ethers.Contract(config.contractAddress, ASSET_REGISTRY_ABI, wallet);
-
-      const tx = await contract.transfer(t7Uuid.trim(), target);
-      await tx.wait();
-      recordResult({
-        status: "SUCCESS",
-        action: `T7: Transfer podpisany przez ${t7OtherSigner}`,
-        message: "Transakcja wykonana.",
-        txHash: tx.hash,
-        rpcUsed: rpcInfo.label,
-      });
+      const aliceAddr = userWallets.Alice?.address || publicDir.Alice;
+      await buildAndBroadcastUnsignedTransfer(aliceAddr, transferUuid, publicDir.Bob, simulateRpcFailure);
+      showBanner("SUCCESS", "Nieoczekiwany sukces", "Niepodpisana transakcja nie powinna zostać przyjęta.");
     } catch (err) {
-      recordResult({
-        status: "REJECTED / FAILED",
-        action: `T7: Transfer podpisany przez ${t7OtherSigner} (${t7Uuid})`,
-        message: `Odrzucono przez smart contract (podpis nie należy do aktualnego właściciela): ${parseEthersError(err)}`,
-      });
-      await handleLookupAsset(t7Uuid.trim());
-    } finally {
-      setBusy(false);
+      showBanner(
+        "REJECTED / FAILED",
+        "TEST T7 — Transakcja bez podpisu odrzucona",
+        `Węzeł odrzucił niepodpisaną transakcję zgodnie z oczekiwaniem: ${extractReadableError(err)}`
+      );
     }
   };
 
-  // T7 & T8: Generate Raw TX signed locally with Alice's key
-  const handleGenerateRawTx = async () => {
-    setBusy(true);
+  // Test T8: Utwórz i wyślij Raw TX
+  const handleSendSignedRawT8 = async () => {
     try {
-      const alice = userMap.Alice;
-      if (!alice) throw new Error("Brak klucza Alice w localStorage.");
-      const target = rawRecipient.trim();
-      if (!ethers.isAddress(target)) throw new Error("Nieprawidłowy adres odbiorcy.");
-
-      const res = await signRawTransferTx({
-        privateKey: alice.privateKey,
-        config,
-        uuid: rawUuid.trim(),
-        to: target,
-        simulatePrimaryOutage: simulateOutage,
-      });
-      setRawTxHex(res.rawHex);
-      setRawTxMeta({ nonce: res.nonce, txHash: res.txHash, from: res.from });
-      recordResult({
-        status: "SUCCESS",
-        action: "T7: Podpisano Raw TX lokalnie kluczem Alice",
-        message: `Wygenerowano surową transakcję (nonce=${res.nonce}, txHash=${res.txHash}). Nie została jeszcze wysłana.`,
-      });
+      const pk = getActiveSignerPrivateKey();
+      showBanner("PENDING", "TEST T8 — Wysyłanie podpisanej surowej transakcji (Raw TX)...", "Trwa zapis w bloku...");
+      const res = await createAndSendSignedRawTransfer(pk, rawTxUuid, rawTxRecipient, simulateRpcFailure);
+      setSavedRawTxHex(res.signedRawHex);
+      showBanner(
+        "SUCCESS",
+        "TEST T8 — Wysłano Raw TX (zapisano hex do próby Replay)",
+        `Transakcja zatwierdzona w bloku #${res.blockNumber}. Kliknij teraz „Ponownie wyślij ten sam Raw TX (Replay Attack)”.`,
+        res.txHash,
+        res.rpcLabel
+      );
+      await refreshBalancesAndSummary();
     } catch (err) {
-      recordResult({
-        status: "REJECTED / FAILED",
-        action: "T7: Generowanie Raw TX",
-        message: parseEthersError(err),
-      });
-    } finally {
-      setBusy(false);
+      showBanner("REJECTED / FAILED", "Błąd wysyłki Raw TX", extractReadableError(err));
     }
   };
 
-  // T7 & T8: Broadcast exact stored Raw TX without re-signing
-  const handleBroadcastRawTx = async () => {
-    if (!rawTxHex.trim()) return;
-    setBusy(true);
-    let rpcLabel = "";
-    try {
-      const rpcInfo = getActiveRpcInfo(config, simulateOutage);
-      rpcLabel = `${rpcInfo.label} (${rpcInfo.url})`;
-      const provider = createProvider(rpcInfo.url, config.chainId);
-
-      const txHash = (await provider.send("eth_sendRawTransaction", [rawTxHex.trim()])) as string;
-      const receipt = await provider.waitForTransaction(txHash, 1, 60000);
-      if (!receipt || receipt.status !== 1) {
-        recordResult({
-          status: "REJECTED / FAILED",
-          action: `T7/T8: Wysłanie Raw TX (${rawUuid})`,
-          message: "Transakcja odrzucona w bloku (status=0).",
-          txHash,
-          blockNumber: receipt?.blockNumber,
-          rpcUsed: rpcLabel,
-        });
-      } else {
-        recordResult({
-          status: "SUCCESS",
-          action: `T7/T8: Wysłanie Raw TX (${rawUuid})`,
-          message: "Surowa transakcja Alice została zaakceptowana i zatwierdzona na blockchainie!",
-          txHash,
-          blockNumber: receipt.blockNumber,
-          rpcUsed: rpcLabel,
-        });
-      }
-      await refreshBalances();
-      await refreshAllAssets();
-      await handleLookupAsset(rawUuid.trim());
-    } catch (err) {
-      recordResult({
-        status: "REJECTED / FAILED",
-        action: `T8: Ponowne wysłanie tego samego Raw TX (${rawUuid})`,
-        message: `Odrzucono przez węzeł (ochrona przed replay / konflikt nonce): ${parseEthersError(err)}`,
-        rpcUsed: rpcLabel || undefined,
-      });
-      await handleLookupAsset(rawUuid.trim());
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  // T13 Step 1: Prepare & sign two conflicting transactions with same nonce
-  const handlePrepareConflict = async () => {
-    setBusy(true);
-    setConflictResult(null);
-    try {
-      const alice = userMap.Alice;
-      const bob = userMap.Bob;
-      const charlie = userMap.Charlie;
-      if (!alice || !bob || !charlie) {
-        throw new Error("Wymagani użytkownicy Alice, Bob i Charlie w localStorage.");
-      }
-      const pair = await prepareConflictTransactions({
-        alicePrivateKey: alice.privateKey,
-        config,
-        uuid: conflictUuid.trim(),
-        bobAddress: bob.address,
-        charlieAddress: charlie.address,
-      });
-      setConflictPair(pair);
-      recordResult({
-        status: "SUCCESS",
-        action: "T13: Przygotowano dwie konfliktujące transakcje",
-        message: `Podpisano lokalnie T1 (${pair.uuid} -> Bob) oraz T2 (${pair.uuid} -> Charlie) z tym samym nonce=${pair.nonce}.`,
-      });
-    } catch (err) {
-      recordResult({
-        status: "REJECTED / FAILED",
-        action: "T13: Przygotowanie konfliktu",
-        message: parseEthersError(err),
-      });
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  // T13 & T14 Step 2: Send T1 -> RPC_PRIMARY and T2 -> RPC_SECONDARY simultaneously (Promise.all)
-  const handleExecuteConflict = async () => {
-    if (!conflictPair) return;
-    if (simulateOutage) {
-      recordResult({
-        status: "REJECTED / FAILED",
-        action: "T13: Wykonanie konfliktu",
-        message: "Wyłącz najpierw 'Symuluj awarię RPC #1', aby wysłać T1 przez RPC_PRIMARY i T2 przez RPC_SECONDARY.",
-      });
+  // Test T8: Ponowna emisja (Replay)
+  const handleReplayRawT8 = async () => {
+    if (!savedRawTxHex) {
+      showBanner("REJECTED / FAILED", "Brak surowej transakcji", "Najpierw wygeneruj i wyślij Raw TX lub wklej hex transakcji.");
       return;
     }
-    setBusy(true);
     try {
-      const res = await executeConflictPair(config, conflictPair);
-      setConflictResult(res);
-
-      const pOwner = res.primarySnapshot.owner;
-      const sOwner = res.secondarySnapshot.owner;
-      const converged = Boolean(pOwner && sOwner && pOwner.toLowerCase() === sOwner.toLowerCase());
-
-      recordResult({
-        status: converged ? "SUCCESS" : "REJECTED / FAILED",
-        action: `T13/T14: Konflikt nonce=${conflictPair.nonce} (${conflictPair.uuid})`,
-        message: converged
-          ? `Konsensus rozstrzygnął konflikt deterministycznie! Oba RPC wskazują jednego właściciela: ${addressLabel(pOwner || null)}.`
-          : "Wysłano obie transakcje. Oczekiwanie na finalizację lub brak zbieżności.",
-      });
-      await refreshBalances();
-      await refreshAllAssets();
-      await handleLookupAsset(conflictPair.uuid);
+      const res = await replaySignedRawTransaction(savedRawTxHex, simulateRpcFailure);
+      if (res.rejected) {
+        showBanner("REJECTED / FAILED", "TEST T8 — REJECTED (replay)", res.reason, res.txHash, res.rpcLabel);
+      } else {
+        showBanner("SUCCESS", "Transakcja przyjęta", res.reason, res.txHash, res.rpcLabel);
+      }
     } catch (err) {
-      recordResult({
-        status: "REJECTED / FAILED",
-        action: "T13/T14: Wykonanie konfliktu",
-        message: parseEthersError(err),
-      });
-    } finally {
-      setBusy(false);
+      showBanner("REJECTED / FAILED", "TEST T8 — REJECTED (replay)", extractReadableError(err));
     }
   };
 
-  const handleRefreshConflictFinalization = async () => {
-    if (!conflictPair) return;
-    setBusy(true);
-    try {
-      const [primarySnapshot, secondarySnapshot] = await Promise.all([
-        readAssetSnapshotFromRpc(
-          config.rpcPrimary,
-          "RPC #1 (Primary)",
-          config.contractAddress,
-          conflictPair.uuid,
-          config.chainId
-        ),
-        readAssetSnapshotFromRpc(
-          config.rpcSecondary,
-          "RPC #2 (Secondary)",
-          config.contractAddress,
-          conflictPair.uuid,
-          config.chainId
-        ),
-      ]);
-      setConflictResult((prev) =>
-        prev ? { ...prev, primarySnapshot, secondarySnapshot } : prev
+  // Test T13: Konflikt dwóch sprzecznych transakcji Alice z tym samym nonce
+  const handleStartConflictRaceT13 = async () => {
+    const alicePk = userWallets.Alice?.privateKey;
+    if (!alicePk) {
+      showBanner(
+        "REJECTED / FAILED",
+        "TEST T13 — Brak klucza Alice w tej przeglądarce",
+        "Przełącz się na profil/okno użytkownika Alice (gdzie załadowany jest klucz Alice), aby podpisać obie transakcje konfliktu."
       );
-      await refreshAllAssets();
-      await handleLookupAsset(conflictPair.uuid);
-    } finally {
-      setBusy(false);
+      return;
+    }
+    try {
+      showBanner("PENDING", `TEST T13 — Wyścig transakcji dla ${raceUuid}...`, "Wysyłanie T1 (Alice -> Bob) na RPC #1 oraz T2 (Alice -> Charlie) na RPC #2...");
+      const res = await executeConflictRaceT13(alicePk, raceUuid, publicDir.Bob, publicDir.Charlie);
+      const summary = [
+        `Użyty wspólny nonce Alice: ${res.sharedNonce}`,
+        `T1 (${raceUuid} -> Bob): ${res.tx1Outcome}`,
+        `T2 (${raceUuid} -> Charlie): ${res.tx2Outcome}`,
+        res.winningTxHash
+          ? `Zwycięska transakcja: ${res.winningTxHash} (blok #${res.winningBlockNumber}). Odczekaj ~13 min na finalizację epoki na Sepolii i kliknij weryfikację T14.`
+          : "Oczekiwanie na potwierdzenie jednej z transakcji...",
+      ].join("\n");
+      setRaceLog(summary);
+      if (res.winningBlockNumber) {
+        setRaceTxBlock(res.winningBlockNumber);
+      }
+      showBanner(
+        "SUCCESS",
+        `TEST T13 — Zakończono wyścig dla ${raceUuid}`,
+        `Zwycięski blok: #${res.winningBlockNumber ?? "nieznany"}. Przejdź do kroku T14 po osiągnięciu finalizacji (~13 min na Sepolii).`,
+        res.winningTxHash || undefined
+      );
+      await refreshBalancesAndSummary();
+    } catch (err) {
+      showBanner("REJECTED / FAILED", "Błąd testu konfliktu T13", extractReadableError(err));
     }
   };
 
-  const recipientSelector = (
-    value: string,
-    onChange: (val: string) => void,
-    idPrefix: string
-  ) => (
-    <div className="field">
-      <label htmlFor={idPrefix}>Odbiorca (adres)</label>
-      <div className="row">
-        <select
-          id={`${idPrefix}-preset`}
-          value={
-            users.find((u) => u.address.toLowerCase() === value.toLowerCase())?.address || "custom"
-          }
-          onChange={(e) => {
-            if (e.target.value !== "custom") onChange(e.target.value);
-          }}
-          style={{ maxWidth: 160 }}
-        >
-          <option value="custom">Własny adres</option>
-          {users.map((u) => (
-            <option key={u.name} value={u.address}>
-              {u.name}
-            </option>
-          ))}
-        </select>
-        <input
-          id={idPrefix}
-          type="text"
-          value={value}
-          onChange={(e) => onChange(e.target.value)}
-          placeholder="0x..."
-          className="mono"
-        />
-      </div>
-    </div>
-  );
+  // Test T14: Weryfikacja stanu w bloku "finalized" na obu RPC
+  const handleVerifyFinalizedT14 = async () => {
+    try {
+      const res = await checkFinalizedConsensusT14(raceUuid, raceTxBlock);
+      setFinalizedResult(res);
+      if (res.bothFinalized && res.ownersMatch) {
+        showBanner(
+          "SUCCESS",
+          `TEST T14 — Konsensus FINALIZED potwierdzony (${raceUuid})`,
+          `Blok transakcji (#${res.txBlockNumber}) ≤ blok sfinalizowany (#${res.primary.finalizedBlockNumber} / #${res.secondary.finalizedBlockNumber}). Oba RPC zwracają zwycięzcę: ${formatAddressLabel(res.primary.owner)}.`
+        );
+      } else {
+        showBanner(
+          "REJECTED / FAILED",
+          `TEST T14 — Transakcja jeszcze nie jest w bloku FINALIZED`,
+          `Blok transakcji: #${res.txBlockNumber}, obecny blok finalized: RPC #1 = #${res.primary.finalizedBlockNumber}, RPC #2 = #${res.secondary.finalizedBlockNumber}. Finalizacja na Sepolii trwa ~13 minut — odczekaj i sprawdź ponownie.`
+        );
+      }
+    } catch (err) {
+      showBanner("REJECTED / FAILED", "Błąd weryfikacji finalized (T14)", extractReadableError(err));
+    }
+  };
 
   return (
-    <div className="container">
-      {/* HEADER */}
-      <header className="header">
+    <div style={{ maxWidth: 1280, margin: "0 auto", padding: "24px", fontFamily: "system-ui, sans-serif", color: "#e2e8f0", background: "#0b1120", minHeight: "100vh" }}>
+      <header style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 16, borderBottom: "1px solid #1e293b", paddingBottom: 16, marginBottom: 20 }}>
         <div>
-          <h1>AssetRegistry — System Zarządzania Aktywami Cyfrowymi</h1>
-          <div className="meta-row">
-            <span className="badge">Ścieżka B: Ethereum Sepolia (Chain ID: {config.chainId})</span>
-            <span className={`badge ${simulateOutage ? "warn" : "ok"}`}>
-              Aktywny punkt dostępu: {simulateOutage ? "RPC #2 (Secondary Failover)" : "RPC #1 (Primary)"}
-            </span>
-            {config.contractAddress ? (
-              <span>
-                Kontrakt:{" "}
-                <a
-                  href={`https://sepolia.etherscan.io/address/${config.contractAddress}`}
-                  target="_blank"
-                  rel="noreferrer"
-                  className="mono"
-                >
-                  {shortenAddr(config.contractAddress)}
-                </a>
-              </span>
-            ) : (
-              <span className="badge err">Brak CONTRACT_ADDRESS</span>
-            )}
+          <h1 style={{ margin: 0, fontSize: 22 }}>System Zarządzania Cyfrowymi Aktywami — Ethereum Sepolia (Chain ID: 11155111)</h1>
+          <div style={{ fontSize: 13, color: "#94a3b8", marginTop: 4 }}>
+            Kontrakt: <code>{CONTRACT_ADDRESS}</code> | Zero centralnej bazy (R11) | Historia w kontrakcie (R9)
           </div>
         </div>
-
-        <div className="row">
-          <label className={`outage-toggle ${simulateOutage ? "active" : ""}`}>
-            <input
-              type="checkbox"
-              checked={simulateOutage}
-              onChange={(e) => setSimulateOutage(e.target.checked)}
-            />
-            <span>Symuluj awarię RPC #1 (R12)</span>
-          </label>
-          <button
-            type="button"
-            className="secondary"
-            onClick={() => setShowConfigEditor((v) => !v)}
-          >
-            {showConfigEditor ? "Ukryj konfigurację" : "Konfiguracja RPC"}
-          </button>
-        </div>
+        <label style={{ display: "flex", alignItems: "center", gap: 8, background: simulateRpcFailure ? "#7f1d1d" : "#1e293b", padding: "10px 14px", borderRadius: 8, cursor: "pointer", border: "1px solid #334155" }}>
+          <input
+            type="checkbox"
+            checked={simulateRpcFailure}
+            onChange={(e) => setSimulateRpcFailure(e.target.checked)}
+          />
+          <strong>Symuluj awarię RPC #1 (R12 — Failover na RPC #2)</strong>
+        </label>
       </header>
 
-      {/* OPTIONAL CONFIG EDITOR */}
-      {showConfigEditor && (
-        <section className="card">
-          <h2>Konfiguracja RPC i Kontraktu (z .env lub nadpisana w localStorage)</h2>
-          <div className="grid-2">
-            <div className="field">
-              <label>RPC_PRIMARY (Dostawca #1)</label>
-              <input
-                type="text"
-                value={config.rpcPrimary}
-                onChange={(e) => setConfig({ ...config, rpcPrimary: e.target.value })}
-              />
-            </div>
-            <div className="field">
-              <label>RPC_SECONDARY (Dostawca #2)</label>
-              <input
-                type="text"
-                value={config.rpcSecondary}
-                onChange={(e) => setConfig({ ...config, rpcSecondary: e.target.value })}
-              />
-            </div>
-            <div className="field">
-              <label>CONTRACT_ADDRESS</label>
-              <input
-                type="text"
-                className="mono"
-                value={config.contractAddress}
-                onChange={(e) => setConfig({ ...config, contractAddress: e.target.value })}
-              />
-            </div>
-            <div className="field">
-              <label>DEPLOY_BLOCK</label>
-              <input
-                type="number"
-                value={config.deployBlock}
-                onChange={(e) => setConfig({ ...config, deployBlock: Number(e.target.value) || 0 })}
-              />
-            </div>
-          </div>
-          <div className="row">
-            <button
-              type="button"
-              onClick={() => {
-                saveNetworkConfigOverride(config);
-                recordResult({
-                  status: "SUCCESS",
-                  action: "Zapis konfiguracji",
-                  message: "Zapisano konfigurację RPC/kontraktu w localStorage.",
-                });
-              }}
-            >
-              Zapisz w przeglądarce
-            </button>
-            <button
-              type="button"
-              className="secondary"
-              onClick={() => {
-                clearNetworkConfigOverride();
-                const fresh = loadNetworkConfig();
-                setConfig(fresh);
-              }}
-            >
-              Przywróć z .env
-            </button>
-          </div>
-        </section>
-      )}
-
-      {/* GLOBAL OPERATION RESULT BANNER */}
-      {lastResult && (
+      {banner && (
         <div
-          className={`result-banner ${lastResult.status === "SUCCESS" ? "success" : "failed"}`}
+          style={{
+            padding: 16,
+            borderRadius: 8,
+            marginBottom: 20,
+            border: `1px solid ${banner.status === "SUCCESS" ? "#10b981" : banner.status === "PENDING" ? "#f59e0b" : "#ef4444"}`,
+            background: banner.status === "SUCCESS" ? "#064e3b" : banner.status === "PENDING" ? "#451a03" : "#450a0a",
+          }}
         >
-          <div className="result-banner-title">
-            <span>
-              WYNIK OPERACJI: <strong>{lastResult.status}</strong> — {lastResult.action}
-            </span>
-            <span className="small-muted">{lastResult.timestamp}</span>
+          <div style={{ display: "flex", justifyContent: "space-between", fontWeight: 700 }}>
+            <span>WYNIK OPERACJI: {banner.status} — {banner.title}</span>
+            <span>{banner.timestamp}</span>
           </div>
-          <div>{lastResult.message}</div>
-          <div className="meta-row" style={{ marginTop: 6 }}>
-            {lastResult.txHash && (
-              <span>
-                txHash:{" "}
-                <a
-                  href={`https://sepolia.etherscan.io/tx/${lastResult.txHash}`}
-                  target="_blank"
-                  rel="noreferrer"
-                  className="mono"
-                >
-                  {lastResult.txHash}
-                </a>
-              </span>
-            )}
-            {lastResult.blockNumber !== undefined && <span>Blok: #{lastResult.blockNumber}</span>}
-            {lastResult.rpcUsed && <span>RPC: {lastResult.rpcUsed}</span>}
-          </div>
+          <div style={{ marginTop: 6, whiteSpace: "pre-wrap" }}>{banner.message}</div>
+          {banner.txHash && (
+            <div style={{ marginTop: 6, fontSize: 13 }}>
+              txHash: <code>{banner.txHash}</code>{" "}
+              <a href={`https://sepolia.etherscan.io/tx/${banner.txHash}`} target="_blank" rel="noreferrer" style={{ color: "#38bdf8" }}>
+                (Etherscan Sepolia)
+              </a>
+            </div>
+          )}
+          {banner.rpcUsed && <div style={{ marginTop: 4, fontSize: 12, color: "#cbd5e1" }}>Węzeł: {banner.rpcUsed}</div>}
         </div>
       )}
 
-      {/* USER PANEL (R7) */}
-      <section className="card">
-        <h2>Panel Użytkowników i Kluczy Prywatnych (R7 — bez centralnej bazy)</h2>
-        <div className="role-grid">
+      {/* PANEL UŻYTKOWNIKÓW I IZOLACJI KLUCZY (R7 / T7) */}
+      <section style={{ background: "#111827", border: "1px solid #1e293b", borderRadius: 10, padding: 18, marginBottom: 20 }}>
+        <h2 style={{ marginTop: 0, fontSize: 17 }}>Panel Ról, Izolacji Kluczy Prywatnych i Adresów Publicznych (R7 / T7)</h2>
+        <p style={{ fontSize: 13, color: "#94a3b8", marginTop: 0 }}>
+          Każdy użytkownik generuje swój klucz prywatny lokalnie we własnym oknie/profilu przeglądarki lub wczytuje wyłącznie swój plik portfela. Administrator zna jedynie publiczne adresy odbiorców.
+        </p>
+
+        <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(240px, 1fr))", gap: 12, marginBottom: 14 }}>
           {(["Admin", "Alice", "Bob", "Charlie"] as RoleName[]).map((role) => {
-            const addr = role === "Admin" ? adminWalletAddress : userMap[role]?.address || "";
-            const hasKey =
-              role === "Admin" ? Boolean(adminKey.trim()) : Boolean(userMap[role]?.privateKey);
+            const isSelected = activeRole === role;
+            const hasLocalKey = role === "Admin" ? Boolean(adminPkInput) : Boolean(userWallets[role]?.privateKey);
+            const displayAddr = role === "Admin" ? adminAddress : userWallets[role]?.address || publicDir[role];
+
             return (
-              <button
-                type="button"
+              <div
                 key={role}
-                className={`role-card ${activeRole === role ? "selected" : ""}`}
                 onClick={() => setActiveRole(role)}
+                style={{
+                  padding: 12,
+                  borderRadius: 8,
+                  cursor: "pointer",
+                  border: isSelected ? "2px solid #3b82f6" : "1px solid #334155",
+                  background: isSelected ? "#1e293b" : "#0f172a",
+                }}
               >
-                <div className="role-name">
-                  <span>{role}</span>
-                  <span className={`badge ${hasKey ? "ok" : "warn"}`}>
-                    {hasKey ? "Klucz OK" : "Brak klucza"}
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                  <strong>{role}</strong>
+                  <span style={{ fontSize: 11, padding: "2px 6px", borderRadius: 4, background: hasLocalKey ? "#065f46" : "#374151", color: "#fff" }}>
+                    {hasLocalKey ? "Klucz lokalny OK" : "Tylko adres pub."}
                   </span>
                 </div>
-                <div className="role-addr mono">{addr || "Nie wczytano"}</div>
-                <div className="role-bal">
-                  Saldo: {balances[role] !== undefined ? `${balances[role]} ETH` : "-"}
-                </div>
-              </button>
+                <div style={{ fontSize: 12, color: "#94a3b8", marginTop: 6, wordBreak: "break-all" }}>{displayAddr}</div>
+                <div style={{ fontSize: 13, color: "#34d399", marginTop: 6 }}>Saldo: {balances[role]} ETH</div>
+
+                {role !== "Admin" && (
+                  <div style={{ display: "flex", gap: 6, marginTop: 8, flexWrap: "wrap" }} onClick={(e) => e.stopPropagation()}>
+                    <button type="button" onClick={() => handleGenerateLocalWallet(role)} style={{ fontSize: 11, padding: "4px 6px" }}>
+                      Generuj lokalnie
+                    </button>
+                    {hasLocalKey && (
+                      <>
+                        <button type="button" onClick={() => handleDownloadWalletFile(role)} style={{ fontSize: 11, padding: "4px 6px" }}>
+                          Pobierz JSON
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            removeUserWallet(role);
+                            setUserWallets(getStoredUserWallets());
+                          }}
+                          style={{ fontSize: 11, padding: "4px 6px" }}
+                        >
+                          Usuń klucz
+                        </button>
+                      </>
+                    )}
+                  </div>
+                )}
+              </div>
             );
           })}
         </div>
 
-        <div className="row" style={{ marginBottom: 12 }}>
-          <label className="file-btn">
-            Wczytaj klucze z pliku users.json
-            <input type="file" accept=".json,application/json" onChange={handleImportUsersFile} />
+        <div style={{ display: "flex", gap: 10, flexWrap: "wrap", alignItems: "center", marginBottom: 12 }}>
+          <label style={{ background: "#2563eb", color: "#fff", padding: "8px 12px", borderRadius: 6, cursor: "pointer", fontSize: 13 }}>
+            Wczytaj pojedynczy plik portfela użytkownika (*.json)
+            <input type="file" accept=".json" onChange={handleImportSingleWalletFile} style={{ display: "none" }} />
           </label>
-          <button type="button" className="secondary" onClick={handleGenerateLocalUsers}>
-            Generuj nowych użytkowników (localStorage)
+          <button type="button" onClick={() => setStorageAuditJson(inspectLocalStorageSecuritySnapshot())} style={{ padding: "8px 12px" }}>
+            Audyt izolacji localStorage (Test T7)
           </button>
           <button
             type="button"
-            className="secondary"
-            onClick={() => setShowLocalStorageModal((v) => !v)}
+            onClick={() => {
+              clearAllLocalStorageKeys();
+              setAdminPkInput("");
+              setUserWallets({});
+              setStorageAuditJson(null);
+            }}
+            style={{ padding: "8px 12px" }}
           >
-            {showLocalStorageModal
-              ? "Ukryj klucze w localStorage"
-              : "Pokaż klucze w localStorage (Test T7)"}
+            Wyczyść klucze z tego okna
           </button>
-          <button type="button" className="secondary" onClick={refreshBalances} disabled={busy}>
-            Odśwież salda ETH
+          <button type="button" onClick={refreshBalancesAndSummary} style={{ padding: "8px 12px" }}>
+            Odśwież salda i listę aktywów
           </button>
         </div>
 
-        <div className="field" style={{ maxWidth: 680 }}>
-          <label htmlFor="admin-key-input">
-            Klucz prywatny Admina (Deployer — przechowywany wyłącznie lokalnie w przeglądarce do wywołań issue)
+        <div>
+          <label style={{ fontSize: 13, display: "block", marginBottom: 4 }}>
+            Klucz prywatny Admina (wypełniaj WYŁĄCZNIE w oknie Administratora):
           </label>
           <input
-            id="admin-key-input"
             type="password"
-            className="mono"
-            placeholder="0x... (wklej DEPLOYER_PRIVATE_KEY do wykonywania operacji ISSUE)"
-            value={adminKey}
-            onChange={(e) => {
-              setAdminKey(e.target.value);
-              saveAdminKeyToStorage(e.target.value);
-            }}
+            value={adminPkInput}
+            onChange={(e) => handleSaveAdminKey(e.target.value)}
+            placeholder="0x..."
+            style={{ width: "100%", maxWidth: 520, padding: 8, borderRadius: 6, border: "1px solid #334155", background: "#0f172a", color: "#fff" }}
           />
         </div>
 
-        {showLocalStorageModal && (
-          <div className="op-box">
-            <strong>Inspektor localStorage (dowód dla Testu T7 — klucze wyłącznie po stronie klienta):</strong>
-            <div className="small-muted" style={{ marginTop: 4 }}>
-              W aplikacji nie istnieje żadna centralna baza danych ani backend. Podpisy ECDSA są
-              wykonywane lokalnie w przeglądarce przez ethers.js, a smart contract weryfikuje{" "}
-              <code>msg.sender</code> (odzyskany z podpisu transakcji).
-            </div>
-            <pre className="pre-box">
-              {`localStorage["${USERS_STORAGE_KEY}"] =\n${JSON.stringify(users, null, 2)}\n\nlocalStorage["${ADMIN_KEY_STORAGE_KEY}"] = ${
-                adminKey ? `"${adminKey.slice(0, 10)}...(${adminKey.length} znaków)"` : "null"
-              }`}
-            </pre>
-          </div>
+        {storageAuditJson && (
+          <pre style={{ marginTop: 12, padding: 12, background: "#020617", border: "1px solid #334155", borderRadius: 6, fontSize: 12, overflowX: "auto" }}>
+            {storageAuditJson}
+          </pre>
         )}
       </section>
 
-      {/* ALL CONTRACT ASSETS & USER BALANCES */}
-      <section className="card">
-        <div className="section-header-row">
-          <h2>Wszystkie aktywa w kontrakcie i stan posiadania (Balance)</h2>
-          <div className="row">
-            {allAssetsMeta && (
-              <span className="small-muted">Blok #{allAssetsMeta.blockNumber}</span>
-            )}
-            <button
-              type="button"
-              className="secondary"
-              onClick={refreshAllAssets}
-              disabled={busy || allAssetsLoading}
-            >
-              {allAssetsLoading ? "Odświeżanie..." : "Odśwież"}
-            </button>
-          </div>
+      {/* ZBIORCZY STAN POSIADANIA AKTYWÓW */}
+      <section style={{ background: "#111827", border: "1px solid #1e293b", borderRadius: 10, padding: 18, marginBottom: 20 }}>
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 12 }}>
+          <h2 style={{ margin: 0, fontSize: 17 }}>Wszystkie aktywa w kontrakcie i stan posiadania ({allAssets.length})</h2>
+          {summaryMeta && <span style={{ fontSize: 12, color: "#94a3b8" }}>Blok #{summaryMeta.block}</span>}
         </div>
 
-        {allAssetsError && (
-          <div className="result-banner failed" style={{ marginBottom: 12 }}>
-            <strong>Błąd odczytu aktywów z kontraktu:</strong> {allAssetsError}
-          </div>
+        <div style={{ display: "grid", gridTemplateColumns: "repeat(3, 1fr)", gap: 12, marginBottom: 14 }}>
+          {USER_ROLES.map((role) => {
+            const addr = (userWallets[role]?.address || publicDir[role]).toLowerCase();
+            const ownedAll = allAssets.filter((a) => a.owner.toLowerCase() === addr);
+            const ownedActive = ownedAll.filter((a) => a.status === "ACTIVE");
+            return (
+              <div key={role} style={{ background: "#0f172a", padding: 12, borderRadius: 8, border: "1px solid #1e293b" }}>
+                <strong>{role}</strong>
+                <div style={{ fontSize: 13, marginTop: 4 }}>
+                  Wszystkie: <strong>{ownedAll.length}</strong> | Tylko ACTIVE: <strong style={{ color: "#34d399" }}>{ownedActive.length}</strong>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+
+        {allAssets.length > 0 && (
+          <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 13 }}>
+            <thead>
+              <tr style={{ borderBottom: "1px solid #334155", textAlign: "left", color: "#94a3b8" }}>
+                <th style={{ padding: 8 }}>UUID</th>
+                <th style={{ padding: 8 }}>Aktualny właściciel</th>
+                <th style={{ padding: 8 }}>Status</th>
+              </tr>
+            </thead>
+            <tbody>
+              {allAssets.map((a) => (
+                <tr key={a.uuid} style={{ borderBottom: "1px solid #1e293b" }}>
+                  <td style={{ padding: 8 }}>
+                    <button type="button" onClick={() => { setInspectUuid(a.uuid); handleInspectAsset(a.uuid); }}>
+                      {a.uuid}
+                    </button>
+                  </td>
+                  <td style={{ padding: 8 }}>{formatAddressLabel(a.owner)}</td>
+                  <td style={{ padding: 8, color: a.status === "ACTIVE" ? "#34d399" : "#f59e0b", fontWeight: 600 }}>{a.status}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
         )}
+      </section>
 
-        <h3 style={{ marginTop: 0 }}>Podsumowanie posiadanych aktywów</h3>
-        <div className="balance-summary-grid">
-          {userAssetBalances.map((item) => (
-            <div key={item.name} className="balance-card">
-              <div className="balance-card-header">
-                <span className="balance-card-name">{item.name}</span>
-                <span className="small-muted mono" title={item.address || undefined}>
-                  {item.address ? shortenAddr(item.address) : "Brak adresu"}
-                </span>
-              </div>
-              <div className="balance-metrics">
-                <div>
-                  <div className="balance-metric-label">Wszystkie</div>
-                  <div className="balance-metric-value">{item.totalCount}</div>
-                </div>
-                <div>
-                  <div className="balance-metric-label">Tylko ACTIVE</div>
-                  <div className="balance-metric-value" style={{ color: "var(--success-text)" }}>
-                    {item.activeCount}
-                  </div>
-                </div>
-              </div>
+      {/* OPERACJE GŁÓWNE + PODGLĄD HISTORII */}
+      <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 20, marginBottom: 20 }}>
+        <section style={{ background: "#111827", border: "1px solid #1e293b", borderRadius: 10, padding: 18 }}>
+          <h2 style={{ marginTop: 0, fontSize: 17 }}>Operacje na aktywach — Aktywny podpisujący: <span style={{ color: "#60a5fa" }}>{activeRole}</span></h2>
+
+          <form onSubmit={handleIssue} style={{ marginBottom: 16, paddingBottom: 16, borderBottom: "1px solid #1e293b" }}>
+            <h3 style={{ margin: "0 0 8px 0", fontSize: 15 }}>1. ISSUE (tylko Admin)</h3>
+            <div style={{ display: "flex", gap: 8, marginBottom: 8 }}>
+              <input value={issueUuid} onChange={(e) => setIssueUuid(e.target.value)} placeholder="UUID (np. A1)" style={{ padding: 8, flex: 1, background: "#0f172a", color: "#fff", border: "1px solid #334155" }} />
+              <select value={issueRecipientRole} onChange={(e) => setIssueRecipientRole(e.target.value as any)} style={{ padding: 8, background: "#0f172a", color: "#fff", border: "1px solid #334155" }}>
+                <option value="Alice">Alice</option>
+                <option value="Bob">Bob</option>
+                <option value="Charlie">Charlie</option>
+                <option value="CUSTOM">Własny adres</option>
+              </select>
             </div>
-          ))}
-        </div>
+            <input value={issueCustomAddr} onChange={(e) => { setIssueCustomAddr(e.target.value); if (issueRecipientRole !== "CUSTOM") savePublicAddress(issueRecipientRole, e.target.value); }} placeholder="Adres odbiorcy 0x..." style={{ width: "100%", padding: 8, marginBottom: 8, background: "#0f172a", color: "#fff", border: "1px solid #334155" }} />
+            <button type="submit" style={{ padding: "8px 14px", background: "#2563eb", color: "#fff", border: "none", borderRadius: 6 }}>Wykonaj ISSUE</button>
+          </form>
 
-        <h3>Lista wszystkich wydanych aktywów ({allAssets.length})</h3>
-        {allAssets.length === 0 ? (
-          <div className="small-muted">
-            {allAssetsLoading
-              ? "Trwa odczyt listy aktywów z kontraktu..."
-              : "Brak wydanych aktywów w kontrakcie."}
+          <form onSubmit={handleTransfer} style={{ marginBottom: 16, paddingBottom: 16, borderBottom: "1px solid #1e293b" }}>
+            <h3 style={{ margin: "0 0 8px 0", fontSize: 15 }}>2. TRANSFER (tylko właściciel, status ACTIVE)</h3>
+            <div style={{ display: "flex", gap: 8, marginBottom: 8 }}>
+              <input value={transferUuid} onChange={(e) => setTransferUuid(e.target.value)} placeholder="UUID" style={{ padding: 8, flex: 1, background: "#0f172a", color: "#fff", border: "1px solid #334155" }} />
+              <select value={transferRecipientRole} onChange={(e) => setTransferRecipientRole(e.target.value as any)} style={{ padding: 8, background: "#0f172a", color: "#fff", border: "1px solid #334155" }}>
+                <option value="Alice">Alice</option>
+                <option value="Bob">Bob</option>
+                <option value="Charlie">Charlie</option>
+                <option value="CUSTOM">Własny adres</option>
+              </select>
+            </div>
+            <input value={transferCustomAddr} onChange={(e) => setTransferCustomAddr(e.target.value)} placeholder="Adres odbiorcy 0x..." style={{ width: "100%", padding: 8, marginBottom: 8, background: "#0f172a", color: "#fff", border: "1px solid #334155" }} />
+            <button type="submit" style={{ padding: "8px 14px", background: "#2563eb", color: "#fff", border: "none", borderRadius: 6 }}>Wykonaj TRANSFER</button>
+          </form>
+
+          <form onSubmit={handleRedeem}>
+            <h3 style={{ margin: "0 0 8px 0", fontSize: 15 }}>3. REDEEM (tylko właściciel, nieodwracalne)</h3>
+            <div style={{ display: "flex", gap: 8 }}>
+              <input value={redeemUuid} onChange={(e) => setRedeemUuid(e.target.value)} placeholder="UUID" style={{ padding: 8, flex: 1, background: "#0f172a", color: "#fff", border: "1px solid #334155" }} />
+              <button type="submit" style={{ padding: "8px 14px", background: "#2563eb", color: "#fff", border: "none", borderRadius: 6 }}>Wykonaj REDEEM</button>
+            </div>
+          </form>
+        </section>
+
+        <section style={{ background: "#111827", border: "1px solid #1e293b", borderRadius: 10, padding: 18 }}>
+          <h2 style={{ marginTop: 0, fontSize: 17 }}>Podgląd stanu i historii z kontraktu (R2, R9, T11)</h2>
+          <div style={{ display: "flex", gap: 8, marginBottom: 12 }}>
+            <input value={inspectUuid} onChange={(e) => setInspectUuid(e.target.value)} placeholder="UUID" style={{ padding: 8, width: 120, background: "#0f172a", color: "#fff", border: "1px solid #334155" }} />
+            <button type="button" onClick={() => handleInspectAsset(inspectUuid)}>Sprawdź stan i historię</button>
+            <button type="button" onClick={handleCompareBothRpcsT11}>Porównaj RPC #1 i #2 (T11)</button>
           </div>
-        ) : (
-          <div className="table-wrap">
-            <table>
+
+          {assetDetails && (
+            <div style={{ background: "#0f172a", padding: 12, borderRadius: 8, marginBottom: 12 }}>
+              <div><strong>UUID:</strong> {assetDetails.uuid} (Blok #{assetDetails.blockNumber})</div>
+              <div><strong>Właściciel:</strong> {formatAddressLabel(assetDetails.owner)}</div>
+              <div><strong>Status:</strong> <span style={{ color: assetDetails.status === "ACTIVE" ? "#34d399" : "#f59e0b" }}>{assetDetails.status}</span></div>
+              <div style={{ fontSize: 12, color: "#94a3b8", marginTop: 4 }}>Źródło: {assetDetails.sourceRpcLabel}</div>
+            </div>
+          )}
+
+          {secondaryCompareDetails && (
+            <div style={{ background: "#0f172a", padding: 12, borderRadius: 8, marginBottom: 12, border: "1px solid #3b82f6" }}>
+              <div><strong>Odczyt z RPC #2 (Secondary):</strong> Blok #{secondaryCompareDetails.blockNumber}</div>
+              <div><strong>Właściciel:</strong> {formatAddressLabel(secondaryCompareDetails.owner)} | <strong>Status:</strong> {secondaryCompareDetails.status}</div>
+            </div>
+          )}
+
+          {assetDetails && (
+            <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 12 }}>
               <thead>
-                <tr>
-                  <th>UUID</th>
-                  <th>Właściciel</th>
-                  <th>Status</th>
+                <tr style={{ borderBottom: "1px solid #334155", textAlign: "left", color: "#94a3b8" }}>
+                  <th style={{ padding: 6 }}>#</th>
+                  <th style={{ padding: 6 }}>Akcja</th>
+                  <th style={{ padding: 6 }}>Od</th>
+                  <th style={{ padding: 6 }}>Do</th>
+                  <th style={{ padding: 6 }}>Blok / Czas</th>
                 </tr>
               </thead>
               <tbody>
-                {allAssets.map((asset) => (
-                  <tr key={asset.uuid}>
-                    <td>
-                      <button
-                        type="button"
-                        className="chip mono"
-                        onClick={() => handleLookupAsset(asset.uuid)}
-                        title="Kliknij, aby zobaczyć szczegóły i historię w podglądzie aktywa"
-                      >
-                        {asset.uuid}
-                      </button>
-                    </td>
-                    <td className="mono" title={asset.owner}>
-                      {ownerWithShortAddr(asset.owner)}
-                    </td>
-                    <td>
-                      <span className={`badge ${asset.status === "ACTIVE" ? "ok" : "warn"}`}>
-                        {asset.status}
-                      </span>
-                    </td>
+                {assetDetails.history.map((h, i) => (
+                  <tr key={i} style={{ borderBottom: "1px solid #1e293b" }}>
+                    <td style={{ padding: 6 }}>{i + 1}</td>
+                    <td style={{ padding: 6 }}><strong>{h.action}</strong></td>
+                    <td style={{ padding: 6 }}>{h.action === "ISSUE" ? "-" : formatAddressLabel(h.from)}</td>
+                    <td style={{ padding: 6 }}>{formatAddressLabel(h.to)}</td>
+                    <td style={{ padding: 6 }}>#{h.blockNumber}<br />{new Date(h.timestamp * 1000).toLocaleString()}</td>
                   </tr>
                 ))}
               </tbody>
             </table>
-          </div>
-        )}
-
-        {allAssetsMeta && (
-          <div className="small-muted" style={{ marginTop: 10 }}>
-            Źródło odczytu (getAllAssetUuids + getAsset): {allAssetsMeta.rpcSource}
-          </div>
-        )}
-      </section>
-
-      {/* MAIN OPERATIONS + ASSET STATE & HISTORY */}
-      <div className="grid-2">
-        {/* R1-R6 OPERATIONS */}
-        <section className="card">
-          <h2>
-            Operacje na Aktywach (R1–R6) — Aktywny podpisujący:{" "}
-            <span style={{ color: "#7cb2ff" }}>{activeRole}</span>
-          </h2>
-
-          <div className="op-box">
-            <h3>1. ISSUE — Utwórz nowe aktywo (tylko Admin)</h3>
-            <div className="field">
-              <label htmlFor="issue-uuid">UUID aktywa</label>
-              <input
-                id="issue-uuid"
-                type="text"
-                value={issueUuid}
-                onChange={(e) => setIssueUuid(e.target.value)}
-                placeholder="np. A1"
-              />
-            </div>
-            {recipientSelector(issueTo, setIssueTo, "issue-to")}
-            <button
-              type="button"
-              disabled={busy}
-              onClick={() =>
-                executeContractWrite(`ISSUE (${issueUuid})`, issueUuid.trim(), (c) =>
-                  c.issue(issueUuid.trim(), issueTo.trim())
-                )
-              }
-            >
-              {busy ? "Przetwarzanie..." : "Wykonaj ISSUE"}
-            </button>
-          </div>
-
-          <div className="op-box">
-            <h3>2. TRANSFER — Przekaż aktywo (tylko aktualny właściciel, ACTIVE)</h3>
-            <div className="field">
-              <label htmlFor="transfer-uuid">UUID aktywa</label>
-              <input
-                id="transfer-uuid"
-                type="text"
-                value={transferUuid}
-                onChange={(e) => setTransferUuid(e.target.value)}
-                placeholder="np. A1"
-              />
-            </div>
-            {recipientSelector(transferTo, setTransferTo, "transfer-to")}
-            <button
-              type="button"
-              disabled={busy}
-              onClick={() =>
-                executeContractWrite(`TRANSFER (${transferUuid})`, transferUuid.trim(), (c) =>
-                  c.transfer(transferUuid.trim(), transferTo.trim())
-                )
-              }
-            >
-              {busy ? "Przetwarzanie..." : "Wykonaj TRANSFER"}
-            </button>
-          </div>
-
-          <div className="op-box">
-            <h3>3. REDEEM — Wykorzystaj aktywo (status → REDEEMED)</h3>
-            <div className="field">
-              <label htmlFor="redeem-uuid">UUID aktywa</label>
-              <input
-                id="redeem-uuid"
-                type="text"
-                value={redeemUuid}
-                onChange={(e) => setRedeemUuid(e.target.value)}
-                placeholder="np. A1"
-              />
-            </div>
-            <button
-              type="button"
-              disabled={busy}
-              onClick={() =>
-                executeContractWrite(`REDEEM (${redeemUuid})`, redeemUuid.trim(), (c) =>
-                  c.redeem(redeemUuid.trim())
-                )
-              }
-            >
-              {busy ? "Przetwarzanie..." : "Wykonaj REDEEM"}
-            </button>
-          </div>
-        </section>
-
-        {/* R2, R9, T11 ASSET INSPECTOR */}
-        <section className="card">
-          <h2>Podgląd Stanu Aktywa & Historia Zdarzeń (R2, R9, T11)</h2>
-          <div className="row" style={{ marginBottom: 10 }}>
-            <input
-              type="text"
-              value={lookupUuid}
-              onChange={(e) => setLookupUuid(e.target.value)}
-              placeholder="Podaj UUID aktywa (np. A1)"
-              style={{ flex: 1 }}
-            />
-            <button type="button" onClick={() => handleLookupAsset()} disabled={busy}>
-              Sprawdź stan i historię
-            </button>
-            <button
-              type="button"
-              className="secondary"
-              onClick={handleCompareBothRpcs}
-              disabled={busy}
-            >
-              Porównaj RPC #1 i RPC #2 (T11)
-            </button>
-          </div>
-
-          <div className="row" style={{ marginBottom: 12 }}>
-            <span className="small-muted">Szybki wybór:</span>
-            {Array.from(new Set(["A1", "A2", "A3", "A4", "A5", ...allUuids])).map((id) => (
-              <button
-                type="button"
-                key={id}
-                className="chip"
-                onClick={() => handleLookupAsset(id)}
-              >
-                {id}
-              </button>
-            ))}
-          </div>
-
-          {assetState && (
-            <div className="op-box">
-              <div className="row" style={{ justifyContent: "space-between", marginBottom: 6 }}>
-                <strong>Stan na blockchainie (UUID: {assetState.uuid})</strong>
-                <span className="small-muted">Blok #{assetState.blockNumber}</span>
-              </div>
-              {assetState.exists ? (
-                <div>
-                  <div>
-                    <strong>Właściciel:</strong>{" "}
-                    <span className="mono">{addressLabel(assetState.owner)}</span>
-                  </div>
-                  <div style={{ marginTop: 4 }}>
-                    <strong>Status:</strong>{" "}
-                    <span
-                      className={`badge ${assetState.status === "ACTIVE" ? "ok" : "warn"}`}
-                    >
-                      {assetState.status}
-                    </span>
-                  </div>
-                  <div className="small-muted" style={{ marginTop: 6 }}>
-                    Źródło odczytu: {assetState.rpcSource}
-                  </div>
-                </div>
-              ) : (
-                <div className="small-muted">
-                  Aktywo o UUID &quot;{assetState.uuid}&quot; nie istnieje jeszcze w kontrakcie.
-                </div>
-              )}
-            </div>
-          )}
-
-          {multiRpcSnapshots && (
-            <div className="op-box">
-              <strong>Niezależny odczyt z dwóch źródeł RPC (Test T11):</strong>
-              <div className="table-wrap">
-                <table>
-                  <thead>
-                    <tr>
-                      <th>Źródło</th>
-                      <th>Status RPC</th>
-                      <th>Właściciel</th>
-                      <th>Status aktywa</th>
-                      <th>Blok</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {multiRpcSnapshots.map((s) => (
-                      <tr key={s.sourceLabel}>
-                        <td>{s.sourceLabel}</td>
-                        <td>
-                          {s.ok ? (
-                            <span className="badge ok">OK</span>
-                          ) : (
-                            <span className="badge err">{s.error}</span>
-                          )}
-                        </td>
-                        <td className="mono">
-                          {s.ok ? (s.exists ? addressLabel(s.owner || null) : "Brak aktywa") : "-"}
-                        </td>
-                        <td>{s.ok ? s.status || "-" : "-"}</td>
-                        <td>{s.ok ? `#${s.blockNumber}` : "-"}</td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            </div>
-          )}
-
-          <h3>Chronologiczna historia zdarzeń (R9 — queryFilter na blockchainie)</h3>
-          {assetHistory.length === 0 ? (
-            <div className="small-muted">Brak zdarzeń dla tego UUID.</div>
-          ) : (
-            <div className="table-wrap">
-              <table>
-                <thead>
-                  <tr>
-                    <th>#</th>
-                    <th>Typ</th>
-                    <th>Od (from)</th>
-                    <th>Do (to / owner)</th>
-                    <th>Blok / Czas</th>
-                    <th>ID operacji (txHash)</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {assetHistory.map((ev, idx) => (
-                    <tr key={`${ev.txHash}-${ev.logIndex}`}>
-                      <td>{idx + 1}</td>
-                      <td>
-                        <span className="badge">{ev.type}</span>
-                      </td>
-                      <td className="mono">{ev.from ? addressLabel(ev.from) : "-"}</td>
-                      <td className="mono">{ev.to ? addressLabel(ev.to) : addressLabel(ev.owner)}</td>
-                      <td>
-                        #{ev.blockNumber}
-                        <div className="small-muted">
-                          {new Date(ev.timestamp * 1000).toLocaleString("pl-PL")}
-                        </div>
-                      </td>
-                      <td className="mono">
-                        <a
-                          href={`https://sepolia.etherscan.io/tx/${ev.txHash}`}
-                          target="_blank"
-                          rel="noreferrer"
-                        >
-                          {shortenAddr(ev.txHash)}
-                        </a>
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
           )}
         </section>
       </div>
 
-      {/* LOW-LEVEL TESTS PANEL (T7, T8, T13, T14) */}
-      <section className="card">
-        <h2>Panel Testów Niskopoziomowych (T7, T8, T13, T14)</h2>
+      {/* TESTY NISKOPOZIOMOWE: T7, T8, T13, T14 */}
+      <section style={{ background: "#111827", border: "1px solid #1e293b", borderRadius: 10, padding: 18 }}>
+        <h2 style={{ marginTop: 0, fontSize: 17 }}>Testy Niskopoziomowe: Podpis, Replay (T7, T8) oraz Konflikt i Finalizacja (T13, T14)</h2>
 
-        {/* T7 UNAUTHORIZED */}
-        <div className="op-box">
-          <h3>Test T7: Nieautoryzowany transfer (bez podpisu Alice lub z podpisem innego użytkownika)</h3>
-          <div className="grid-2">
-            <div className="field">
-              <label>UUID aktywa (np. A2)</label>
-              <input type="text" value={t7Uuid} onChange={(e) => setT7Uuid(e.target.value)} />
-            </div>
-            {recipientSelector(t7Recipient, setT7Recipient, "t7-to")}
-          </div>
-          <div className="row">
-            <button type="button" className="danger" onClick={handleT7UnsignedTransfer} disabled={busy}>
-              Wyślij transfer BEZ podpisu Alice (surowy tx z zerowym podpisem)
+        <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 20 }}>
+          <div style={{ background: "#0f172a", padding: 14, borderRadius: 8 }}>
+            <h3 style={{ marginTop: 0, fontSize: 15 }}>T7 & T8: Niepodpisana transakcja oraz Replay Attack</h3>
+            <button type="button" onClick={handleTestUnsignedT7} style={{ marginBottom: 12, padding: "8px 12px" }}>
+              Test T7: Wyślij transfer bez podpisu (Unsigned TX)
             </button>
-            <select
-              value={t7OtherSigner}
-              onChange={(e) => setT7OtherSigner(e.target.value as "Bob" | "Charlie")}
-              style={{ width: 140 }}
-            >
-              <option value="Bob">Klucz Bob</option>
-              <option value="Charlie">Klucz Charlie</option>
-            </select>
-            <button
-              type="button"
-              className="danger"
-              onClick={handleT7WrongSignerTransfer}
-              disabled={busy}
-            >
-              Wyślij transfer podpisany przez {t7OtherSigner}
-            </button>
-          </div>
-        </div>
 
-        {/* T7 & T8 RAW TX & REPLAY */}
-        <div className="op-box">
-          <h3>Test T7 &amp; T8: Generator surowej transakcji (Raw TX hex) oraz test powtórzenia (Replay)</h3>
-          <div className="grid-2">
-            <div className="field">
-              <label>UUID aktywa (np. A2)</label>
-              <input type="text" value={rawUuid} onChange={(e) => setRawUuid(e.target.value)} />
+            <div style={{ display: "flex", gap: 8, marginBottom: 8 }}>
+              <input value={rawTxUuid} onChange={(e) => setRawTxUuid(e.target.value)} placeholder="UUID (np. A2)" style={{ padding: 6, width: 100, background: "#020617", color: "#fff", border: "1px solid #334155" }} />
+              <input value={rawTxRecipient} onChange={(e) => setRawTxRecipient(e.target.value)} placeholder="Adres odbiorcy" style={{ padding: 6, flex: 1, background: "#020617", color: "#fff", border: "1px solid #334155" }} />
             </div>
-            {recipientSelector(rawRecipient, setRawRecipient, "raw-to")}
-          </div>
-          <div className="row" style={{ marginBottom: 10 }}>
-            <button type="button" onClick={handleGenerateRawTx} disabled={busy}>
-              Generuj i podpisz Raw TX (kluczem Alice)
-            </button>
-            <button
-              type="button"
-              className="secondary"
-              onClick={handleBroadcastRawTx}
-              disabled={busy || !rawTxHex}
-            >
-              Wyślij ten sam Raw TX (1. klik = T7 PASS, 2. klik = T8 REJECTED)
-            </button>
-          </div>
-          {rawTxMeta && (
-            <div className="small-muted" style={{ marginBottom: 6 }}>
-              Podpisano lokalnie: from=<span className="mono">{rawTxMeta.from}</span> | nonce=
-              <strong>{rawTxMeta.nonce}</strong> | txHash=<span className="mono">{rawTxMeta.txHash}</span>
-            </div>
-          )}
-          <textarea
-            rows={3}
-            className="mono"
-            value={rawTxHex}
-            onChange={(e) => setRawTxHex(e.target.value)}
-            placeholder="Wygenerowany podpisany Raw TX hex (0x02...) pojawi się tutaj..."
-          />
-        </div>
-
-        {/* T13 & T14 CONFLICT GENERATOR */}
-        <div className="op-box">
-          <h3>Test T13 &amp; T14: Generator konfliktu (ten sam nonce, T1→RPC_PRIMARY vs T2→RPC_SECONDARY)</h3>
-          <div className="row" style={{ marginBottom: 10 }}>
-            <div className="field" style={{ maxWidth: 220, marginBottom: 0 }}>
-              <label>UUID aktywa (np. A5)</label>
-              <input
-                type="text"
-                value={conflictUuid}
-                onChange={(e) => setConflictUuid(e.target.value)}
-              />
-            </div>
-            <button type="button" onClick={handlePrepareConflict} disabled={busy}>
-              1. Podpisz lokalnie T1 ({conflictUuid}→Bob) i T2 ({conflictUuid}→Charlie) z tym samym nonce
-            </button>
-            <button
-              type="button"
-              className="danger"
-              onClick={handleExecuteConflict}
-              disabled={busy || !conflictPair}
-            >
-              2. Wyślij jednocześnie (Promise.all): T1→RPC #1, T2→RPC #2
-            </button>
-            {conflictResult && (
-              <button
-                type="button"
-                className="secondary"
-                onClick={handleRefreshConflictFinalization}
-                disabled={busy}
-              >
-                Odśwież stan z obu RPC (T14)
+            <div style={{ display: "flex", gap: 8, marginBottom: 8 }}>
+              <button type="button" onClick={handleSendSignedRawT8} style={{ padding: "8px 10px" }}>1. Utwórz i wyślij Raw TX</button>
+              <button type="button" onClick={handleReplayRawT8} style={{ padding: "8px 10px", background: "#991b1b", color: "#fff", border: "none", borderRadius: 4 }}>
+                2. Ponownie wyślij ten sam Raw TX (T8 Replay)
               </button>
+            </div>
+            <textarea
+              value={savedRawTxHex}
+              onChange={(e) => setSavedRawTxHex(e.target.value)}
+              rows={3}
+              placeholder="0x02f8... (podpisana surowa transakcja Raw TX)"
+              style={{ width: "100%", padding: 6, background: "#020617", color: "#94a3b8", border: "1px solid #334155", fontSize: 11 }}
+            />
+          </div>
+
+          <div style={{ background: "#0f172a", padding: 14, borderRadius: 8 }}>
+            <h3 style={{ marginTop: 0, fontSize: 15 }}>T13 & T14: Wyścig z tym samym nonce i weryfikacja bloku FINALIZED</h3>
+            <div style={{ display: "flex", gap: 8, marginBottom: 8, alignItems: "center" }}>
+              <input value={raceUuid} onChange={(e) => setRaceUuid(e.target.value)} placeholder="UUID (np. A5)" style={{ padding: 6, width: 100, background: "#020617", color: "#fff", border: "1px solid #334155" }} />
+              <button type="button" onClick={handleStartConflictRaceT13} style={{ padding: "8px 12px", background: "#2563eb", color: "#fff", border: "none", borderRadius: 4 }}>
+                T13: Wyślij konflikt (T1→Bob na RPC#1, T2→Charlie na RPC#2)
+              </button>
+            </div>
+            {raceLog && <pre style={{ fontSize: 11, background: "#020617", padding: 8, borderRadius: 4, whiteSpace: "pre-wrap" }}>{raceLog}</pre>}
+
+            <div style={{ display: "flex", gap: 8, marginTop: 10, alignItems: "center" }}>
+              <label style={{ fontSize: 12 }}>Blok zwycięskiej tx:</label>
+              <input type="number" value={raceTxBlock} onChange={(e) => setRaceTxBlock(Number(e.target.value))} style={{ padding: 6, width: 110, background: "#020617", color: "#fff", border: "1px solid #334155" }} />
+              <button type="button" onClick={handleVerifyFinalizedT14} style={{ padding: "8px 12px" }}>
+                T14: Sprawdź stan w bloku FINALIZED (oba RPC)
+              </button>
+            </div>
+
+            {finalizedResult && (
+              <div style={{ marginTop: 10, fontSize: 12, background: "#020617", padding: 10, borderRadius: 6, border: `1px solid ${finalizedResult.bothFinalized ? "#10b981" : "#f59e0b"}` }}>
+                <div><strong>Warunek finalizacji (txBlock ≤ finalizedBlock):</strong> {finalizedResult.bothFinalized ? "SPEŁNIONY (FINALIZED)" : "OCZEKIWANIE (~13 min na Sepolii)"}</div>
+                <div style={{ marginTop: 6 }}>
+                  <strong>{finalizedResult.primary.rpcLabel}:</strong><br />
+                  Właściciel (finalized): {formatAddressLabel(finalizedResult.primary.owner)} | Blok finalized: #{finalizedResult.primary.finalizedBlockNumber}<br />
+                  Hash bloku finalized: <code>{finalizedResult.primary.finalizedBlockHash}</code>
+                </div>
+                <div style={{ marginTop: 6 }}>
+                  <strong>{finalizedResult.secondary.rpcLabel}:</strong><br />
+                  Właściciel (finalized): {formatAddressLabel(finalizedResult.secondary.owner)} | Blok finalized: #{finalizedResult.secondary.finalizedBlockNumber}<br />
+                  Hash bloku finalized: <code>{finalizedResult.secondary.finalizedBlockHash}</code>
+                </div>
+              </div>
             )}
           </div>
-
-          {conflictPair && (
-            <div className="pre-box">
-              {`Przygotowano parę konfliktującą (nonce = ${conflictPair.nonce}):\n`}
-              {`${conflictPair.tx1Label} | txHash=${conflictPair.tx1Hash}\nRawTX1: ${conflictPair.tx1RawHex}\n\n`}
-              {`${conflictPair.tx2Label} | txHash=${conflictPair.tx2Hash}\nRawTX2: ${conflictPair.tx2RawHex}`}
-            </div>
-          )}
-
-          {conflictResult && (
-            <div style={{ marginTop: 12 }}>
-              <div className="table-wrap">
-                <table>
-                  <thead>
-                    <tr>
-                      <th>Transakcja</th>
-                      <th>Wysłano przez</th>
-                      <th>Odpowiedź RPC (eth_sendRawTransaction)</th>
-                      <th>Status finalizacji</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    <tr>
-                      <td>{conflictPair?.tx1Label}</td>
-                      <td className="mono">RPC_PRIMARY</td>
-                      <td>
-                        {conflictResult.tx1Broadcast.ok ? (
-                          <span className="badge ok">ACCEPTED ({shortenAddr(conflictResult.tx1Broadcast.hash || "")})</span>
-                        ) : (
-                          <span className="badge err">REJECTED: {conflictResult.tx1Broadcast.error}</span>
-                        )}
-                      </td>
-                      <td>
-                        <strong>{conflictResult.tx1ReceiptStatus}</strong>
-                        {conflictResult.tx1Block ? ` (Blok #${conflictResult.tx1Block})` : ""}
-                      </td>
-                    </tr>
-                    <tr>
-                      <td>{conflictPair?.tx2Label}</td>
-                      <td className="mono">RPC_SECONDARY</td>
-                      <td>
-                        {conflictResult.tx2Broadcast.ok ? (
-                          <span className="badge ok">ACCEPTED ({shortenAddr(conflictResult.tx2Broadcast.hash || "")})</span>
-                        ) : (
-                          <span className="badge err">REJECTED: {conflictResult.tx2Broadcast.error}</span>
-                        )}
-                      </td>
-                      <td>
-                        <strong>{conflictResult.tx2ReceiptStatus}</strong>
-                        {conflictResult.tx2Block ? ` (Blok #${conflictResult.tx2Block})` : ""}
-                      </td>
-                    </tr>
-                  </tbody>
-                </table>
-              </div>
-
-              <h3 style={{ marginTop: 12 }}>
-                Ostateczny stan odczytany niezależnie z RPC #1 i RPC #2 (Test T14):
-              </h3>
-              <div className="table-wrap">
-                <table>
-                  <thead>
-                    <tr>
-                      <th>Niezależne źródło</th>
-                      <th>Ostateczny właściciel ({conflictPair?.uuid})</th>
-                      <th>Status</th>
-                      <th>Najnowszy blok</th>
-                      <th>Ostatni blok sfinalizowany</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {[conflictResult.primarySnapshot, conflictResult.secondarySnapshot].map((snap) => (
-                      <tr key={snap.sourceLabel}>
-                        <td>{snap.sourceLabel}</td>
-                        <td className="mono">
-                          {snap.ok ? addressLabel(snap.owner || null) : snap.error}
-                        </td>
-                        <td>{snap.ok ? snap.status || "-" : "-"}</td>
-                        <td>{snap.ok ? `#${snap.blockNumber}` : "-"}</td>
-                        <td>
-                          {snap.ok && snap.finalizedBlockNumber !== null
-                            ? `#${snap.finalizedBlockNumber}`
-                            : "-"}
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            </div>
-          )}
         </div>
       </section>
     </div>
   );
 }
+
+export default App;

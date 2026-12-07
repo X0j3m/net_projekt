@@ -1,119 +1,137 @@
 // SPDX-License-Identifier: MIT
-pragma solidity ^0.8.24;
+pragma solidity ^0.8.20;
 
-/**
- * @title AssetRegistry
- * @notice Decentralized registry for unique digital assets (e.g., event tickets)
- *         satisfying requirements R1-R14 on Ethereum Sepolia.
- */
 contract AssetRegistry {
     enum Status {
         ACTIVE,
         REDEEMED
     }
 
+    enum ActionType {
+        ISSUE,
+        TRANSFER,
+        REDEEM
+    }
+
     struct Asset {
         string uuid;
         address owner;
         Status status;
+        bool exists;
     }
 
-    address public immutable admin;
-    uint256 public immutable deployBlock;
+    struct HistoryEntry {
+        ActionType action;
+        address from;
+        address to;
+        uint256 timestamp;
+        uint256 blockNumber;
+    }
+
+    address public admin;
+    uint256 public deployBlock;
 
     mapping(string => Asset) private assets;
-    string[] private assetIds;
+    mapping(string => HistoryEntry[]) private assetHistory;
+    string[] private allUuids;
 
-    event AssetIssued(string uuid, address indexed to, uint256 timestamp);
-    event AssetTransferred(string uuid, address indexed from, address indexed to, uint256 timestamp);
-    event AssetRedeemed(string uuid, address indexed owner, uint256 timestamp);
+    event AssetIssued(string indexed uuidIndexed, string uuid, address indexed to, uint256 timestamp);
+    event AssetTransferred(string indexed uuidIndexed, string uuid, address indexed from, address indexed to, uint256 timestamp);
+    event AssetRedeemed(string indexed uuidIndexed, string uuid, address indexed owner, uint256 timestamp);
+
+    modifier onlyAdmin() {
+        require(msg.sender == admin, "Only admin can perform this action");
+        _;
+    }
 
     constructor() {
         admin = msg.sender;
         deployBlock = block.number;
     }
 
-    /**
-     * @notice Issue a new unique asset to a recipient with ACTIVE status (admin only).
-     */
-    function issue(string calldata uuid, address to) external {
-        require(msg.sender == admin, "Only admin can issue assets");
+    function issue(string calldata uuid, address to) external onlyAdmin {
         require(bytes(uuid).length > 0, "UUID cannot be empty");
-        require(to != address(0), "Recipient cannot be zero address");
-        require(assets[uuid].owner == address(0), "Asset with this UUID already exists");
+        require(to != address(0), "Invalid recipient address");
+        require(!assets[uuid].exists, "Asset with this UUID already exists");
 
         assets[uuid] = Asset({
             uuid: uuid,
             owner: to,
-            status: Status.ACTIVE
+            status: Status.ACTIVE,
+            exists: true
         });
-        assetIds.push(uuid);
+        allUuids.push(uuid);
 
-        emit AssetIssued(uuid, to, block.timestamp);
+        assetHistory[uuid].push(HistoryEntry({
+            action: ActionType.ISSUE,
+            from: address(0),
+            to: to,
+            timestamp: block.timestamp,
+            blockNumber: block.number
+        }));
+
+        emit AssetIssued(uuid, uuid, to, block.timestamp);
     }
 
-    /**
-     * @notice Transfer an ACTIVE asset to another address (current owner only).
-     */
     function transfer(string calldata uuid, address to) external {
-        Asset storage asset = assets[uuid];
-        require(asset.owner != address(0), "Asset does not exist");
-        require(msg.sender == asset.owner, "Only current owner can transfer");
-        require(asset.status == Status.ACTIVE, "Cannot transfer redeemed asset");
-        require(to != address(0), "Recipient cannot be zero address");
+        require(assets[uuid].exists, "Asset does not exist");
+        require(to != address(0), "Invalid recipient address");
+        require(assets[uuid].status == Status.ACTIVE, "Asset is already REDEEMED");
+        require(assets[uuid].owner == msg.sender, "Only current owner can transfer");
 
-        address previousOwner = asset.owner;
-        asset.owner = to;
+        address previousOwner = assets[uuid].owner;
+        assets[uuid].owner = to;
 
-        emit AssetTransferred(uuid, previousOwner, to, block.timestamp);
+        assetHistory[uuid].push(HistoryEntry({
+            action: ActionType.TRANSFER,
+            from: previousOwner,
+            to: to,
+            timestamp: block.timestamp,
+            blockNumber: block.number
+        }));
+
+        emit AssetTransferred(uuid, uuid, previousOwner, to, block.timestamp);
     }
 
-    /**
-     * @notice Redeem an ACTIVE asset, setting its status to REDEEMED while preserving owner.
-     */
     function redeem(string calldata uuid) external {
-        Asset storage asset = assets[uuid];
-        require(asset.owner != address(0), "Asset does not exist");
-        require(msg.sender == asset.owner, "Only current owner can redeem");
-        require(asset.status == Status.ACTIVE, "Asset is already redeemed");
+        require(assets[uuid].exists, "Asset does not exist");
+        require(assets[uuid].status == Status.ACTIVE, "Asset is already REDEEMED");
+        require(assets[uuid].owner == msg.sender, "Only current owner can redeem");
 
-        asset.status = Status.REDEEMED;
+        assets[uuid].status = Status.REDEEMED;
 
-        emit AssetRedeemed(uuid, msg.sender, block.timestamp);
+        assetHistory[uuid].push(HistoryEntry({
+            action: ActionType.REDEEM,
+            from: msg.sender,
+            to: msg.sender,
+            timestamp: block.timestamp,
+            blockNumber: block.number
+        }));
+
+        emit AssetRedeemed(uuid, uuid, msg.sender, block.timestamp);
     }
 
-    /**
-     * @notice Read full asset details by UUID.
-     */
-    function getAsset(string calldata uuid)
-        external
-        view
-        returns (string memory assetUuid, address owner, Status status)
-    {
-        Asset storage asset = assets[uuid];
-        require(asset.owner != address(0), "Asset does not exist");
-        return (asset.uuid, asset.owner, asset.status);
+    function getAsset(string calldata uuid) external view returns (string memory, address, Status) {
+        require(assets[uuid].exists, "Asset does not exist");
+        Asset memory a = assets[uuid];
+        return (a.uuid, a.owner, a.status);
     }
 
-    /**
-     * @notice Read current owner of an asset by UUID.
-     */
+    function getAssetHistory(string calldata uuid) external view returns (HistoryEntry[] memory) {
+        require(assets[uuid].exists, "Asset does not exist");
+        return assetHistory[uuid];
+    }
+
     function getOwner(string calldata uuid) external view returns (address) {
-        require(assets[uuid].owner != address(0), "Asset does not exist");
+        require(assets[uuid].exists, "Asset does not exist");
         return assets[uuid].owner;
     }
 
-    /**
-     * @notice Check whether an asset exists.
-     */
     function assetExists(string calldata uuid) external view returns (bool) {
-        return assets[uuid].owner != address(0);
+        return assets[uuid].exists;
     }
 
-    /**
-     * @notice List all issued asset UUIDs.
-     */
     function getAllAssetUuids() external view returns (string[] memory) {
-        return assetIds;
+        return allUuids;
     }
 }

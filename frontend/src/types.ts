@@ -1,96 +1,53 @@
 export type RoleName = "Admin" | "Alice" | "Bob" | "Charlie";
 
-export interface LocalUser {
-  name: "Alice" | "Bob" | "Charlie";
+export type AssetStatus = "ACTIVE" | "REDEEMED";
+
+export interface StoredUserWallet {
+  name: Exclude<RoleName, "Admin">;
   address: string;
   privateKey: string;
 }
 
-export interface NetworkConfig {
-  rpcPrimary: string;
-  rpcSecondary: string;
-  contractAddress: string;
-  deployBlock: number;
-  chainId: number;
-}
-
-export type AssetStatus = "ACTIVE" | "REDEEMED";
-
-export interface AssetState {
-  exists: boolean;
-  uuid: string;
-  owner: string;
-  status: AssetStatus | null;
+export interface HistoryEventItem {
+  action: "ISSUE" | "TRANSFER" | "REDEEM";
+  from: string;
+  to: string;
+  timestamp: number;
   blockNumber: number;
-  rpcSource: string;
 }
 
-export interface RegistryAssetItem {
+export interface AssetDetails {
   uuid: string;
   owner: string;
   status: AssetStatus;
-}
-
-export interface RegistryAssetsSnapshot {
-  assets: RegistryAssetItem[];
+  history: HistoryEventItem[];
+  sourceRpcLabel: string;
   blockNumber: number;
-  rpcSource: string;
 }
 
-export interface AssetHistoryEvent {
-  type: "ISSUE" | "TRANSFER" | "REDEEM";
+export interface FinalizedRpcSnapshot {
+  rpcLabel: string;
+  owner: string;
+  status: AssetStatus;
+  finalizedBlockNumber: number;
+  finalizedBlockHash: string;
+  isTxIncludedInFinalized: boolean;
+}
+
+export interface FinalizedComparisonResult {
   uuid: string;
-  from: string | null;
-  to: string | null;
-  owner: string | null;
-  timestamp: number;
-  blockNumber: number;
-  txHash: string;
-  logIndex: number;
+  txBlockNumber: number;
+  primary: FinalizedRpcSnapshot;
+  secondary: FinalizedRpcSnapshot;
+  bothFinalized: boolean;
+  ownersMatch: boolean;
 }
 
-export interface OperationResult {
-  status: "SUCCESS" | "REJECTED / FAILED";
-  action: string;
+export interface OperationBanner {
+  status: "SUCCESS" | "REJECTED / FAILED" | "PENDING";
+  title: string;
   message: string;
   txHash?: string;
-  blockNumber?: number;
   rpcUsed?: string;
   timestamp: string;
-}
-
-export interface MultiRpcSnapshot {
-  sourceLabel: string;
-  rpcUrl: string;
-  ok: boolean;
-  error?: string;
-  exists?: boolean;
-  owner?: string;
-  status?: AssetStatus | null;
-  blockNumber?: number;
-  finalizedBlockNumber?: number | null;
-}
-
-export interface ConflictPreparedPair {
-  uuid: string;
-  nonce: number;
-  tx1Label: string;
-  tx1Recipient: string;
-  tx1RawHex: string;
-  tx1Hash: string;
-  tx2Label: string;
-  tx2Recipient: string;
-  tx2RawHex: string;
-  tx2Hash: string;
-}
-
-export interface ConflictExecutionResult {
-  tx1Broadcast: { ok: boolean; hash?: string; error?: string; rpc: string };
-  tx2Broadcast: { ok: boolean; hash?: string; error?: string; rpc: string };
-  tx1ReceiptStatus?: "MINED_SUCCESS" | "MINED_REVERT" | "DROPPED_OR_REPLACED" | "PENDING";
-  tx2ReceiptStatus?: "MINED_SUCCESS" | "MINED_REVERT" | "DROPPED_OR_REPLACED" | "PENDING";
-  tx1Block?: number;
-  tx2Block?: number;
-  primarySnapshot: MultiRpcSnapshot;
-  secondarySnapshot: MultiRpcSnapshot;
 }

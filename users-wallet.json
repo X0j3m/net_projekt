@@ -1,0 +1,18 @@
+{
+  "0": {
+    "name": "Alice",
+    "address": "0x946593A695c859faF7dB04bb2C5c337F75A245d0",
+    "privateKey": "0x10dfb4b768230a50e35f58bcc504c9e668f2419238eb00379375033fbe522113"
+  },
+  "1": {
+    "name": "Bob",
+    "address": "0x16D2ACa0ED7A4bdC0667e11895b69e3E28ED5432",
+    "privateKey": "0x82e072068eecfe472cbb6c59aed84b5d2039783eb8712848b9905d2aa7d086c2"
+  },
+  "2": {
+    "name": "Charlie",
+    "address": "0x2bFa25be4722c48Ef53aC63831E92F2b31FC39C7",
+    "privateKey": "0xe1cd8b54f850ea015eccc13a5b80501899153f48b93aa1a67053398faa1772ae"
+  },
+  "name": "users"
+}

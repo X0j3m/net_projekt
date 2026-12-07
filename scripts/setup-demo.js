@@ -3,210 +3,126 @@ const path = require("path");
 const { ethers } = require("ethers");
 require("dotenv").config({ path: path.resolve(__dirname, "..", ".env") });
 
-const ROOT_DIR = path.resolve(__dirname, "..");
-const ENV_PATH = path.join(ROOT_DIR, ".env");
-const FRONTEND_ENV_PATH = path.join(ROOT_DIR, "frontend", ".env");
-const USERS_PATH = path.join(ROOT_DIR, "users.json");
-const ARTIFACT_PATH = path.join(
-  ROOT_DIR,
-  "artifacts",
-  "contracts",
-  "AssetRegistry.sol",
-  "AssetRegistry.json"
-);
-const FRONTEND_ABI_PATH = path.join(
-  ROOT_DIR,
-  "frontend",
-  "src",
-  "abi",
-  "AssetRegistry.json"
-);
-
-const SEPOLIA_CHAIN_ID = 11155111n;
-const FUNDING_AMOUNT_ETH = "0.005";
-
 function updateEnvFile(filePath, updates) {
   let content = fs.existsSync(filePath) ? fs.readFileSync(filePath, "utf8") : "";
-  const lines = content.length > 0 ? content.split(/\r?\n/) : [];
-  const seen = new Set();
-
-  const updatedLines = lines.map((line) => {
-    const trimmed = line.trim();
-    if (!trimmed || trimmed.startsWith("#") || !line.includes("=")) {
-      return line;
-    }
-    const eqIndex = line.indexOf("=");
-    const key = line.slice(0, eqIndex).trim();
-    if (Object.prototype.hasOwnProperty.call(updates, key)) {
-      seen.add(key);
-      return `${key}=${updates[key]}`;
-    }
-    return line;
-  });
-
   for (const [key, value] of Object.entries(updates)) {
-    if (!seen.has(key)) {
-      updatedLines.push(`${key}=${value}`);
+    const regex = new RegExp(`^${key}=.*$`, "m");
+    const line = `${key}=${value}`;
+    if (regex.test(content)) {
+      content = content.replace(regex, line);
+    } else {
+      content = content.trimEnd() + (content.length ? "\n" : "") + line + "\n";
     }
   }
-
-  fs.mkdirSync(path.dirname(filePath), { recursive: true });
-  fs.writeFileSync(filePath, updatedLines.join("\n").replace(/\n+$/, "") + "\n", "utf8");
-}
-
-function loadOrCreateUsers(forceNew) {
-  if (!forceNew && fs.existsSync(USERS_PATH)) {
-    const raw = JSON.parse(fs.readFileSync(USERS_PATH, "utf8"));
-    if (
-      raw &&
-      Array.isArray(raw.users) &&
-      raw.users.length === 3 &&
-      raw.users.every((u) => u.name && u.address && u.privateKey)
-    ) {
-      console.log(`Loaded existing users from ${USERS_PATH}`);
-      return raw.users;
-    }
-  }
-
-  const names = ["Alice", "Bob", "Charlie"];
-  const users = names.map((name) => {
-    const wallet = ethers.Wallet.createRandom();
-    return {
-      name,
-      address: wallet.address,
-      privateKey: wallet.privateKey,
-    };
-  });
-
-  const payload = {
-    generatedAt: new Date().toISOString(),
-    network: "sepolia",
-    chainId: Number(SEPOLIA_CHAIN_ID),
-    users,
-  };
-  fs.writeFileSync(USERS_PATH, JSON.stringify(payload, null, 2) + "\n", "utf8");
-  console.log(`Generated new wallets for Alice, Bob, Charlie -> ${USERS_PATH}`);
-  return users;
+  fs.writeFileSync(filePath, content, "utf8");
 }
 
 async function main() {
-  const forceNewUsers = process.argv.includes("--new-users");
+  const rootDir = path.resolve(__dirname, "..");
+  const frontendDir = path.join(rootDir, "frontend");
   const rpcPrimary = process.env.RPC_PRIMARY;
-  const rpcSecondary = process.env.RPC_SECONDARY || "";
   const deployerKey = process.env.DEPLOYER_PRIVATE_KEY;
 
-  if (!rpcPrimary || rpcPrimary.includes("YOUR_ALCHEMY_KEY")) {
-    throw new Error("RPC_PRIMARY is missing or still has placeholder value in .env");
-  }
-  if (!rpcSecondary || rpcSecondary.includes("YOUR_INFURA_KEY")) {
-    console.warn("Warning: RPC_SECONDARY is missing or uses placeholder in .env");
-  }
-  if (!deployerKey || !/^0x[0-9a-fA-F]{64}$/.test(deployerKey) || /^0x0+$/.test(deployerKey)) {
-    throw new Error("DEPLOYER_PRIVATE_KEY is missing or invalid in .env");
-  }
-  if (!fs.existsSync(ARTIFACT_PATH)) {
-    throw new Error(
-      `Compiled artifact not found at ${ARTIFACT_PATH}. Run "npm run compile" first.`
-    );
+  if (!rpcPrimary || !deployerKey) {
+    throw new Error("Brak RPC_PRIMARY lub DEPLOYER_PRIVATE_KEY w pliku .env");
   }
 
   const provider = new ethers.JsonRpcProvider(rpcPrimary);
   const network = await provider.getNetwork();
-  if (network.chainId !== SEPOLIA_CHAIN_ID) {
-    throw new Error(
-      `Expected Ethereum Sepolia (Chain ID ${SEPOLIA_CHAIN_ID}), got ${network.chainId}`
-    );
+  if (network.chainId !== 11155111n) {
+    throw new Error(`Oczekiwano sieci Ethereum Sepolia (Chain ID 11155111), otrzymano ${network.chainId}`);
   }
 
   const deployer = new ethers.Wallet(deployerKey, provider);
-  const deployerBalance = await provider.getBalance(deployer.address);
+  const balance = await provider.getBalance(deployer.address);
+
   console.log("============================================================");
   console.log("AssetRegistry Demo Setup (Ethereum Sepolia - Chain ID 11155111)");
   console.log("============================================================");
   console.log(`Admin / Deployer : ${deployer.address}`);
-  console.log(`Deployer Balance : ${ethers.formatEther(deployerBalance)} ETH`);
-  console.log(`RPC_PRIMARY      : ${rpcPrimary}`);
-  console.log(`RPC_SECONDARY    : ${rpcSecondary || "(not set)"}`);
+  console.log(`Deployer Balance : ${ethers.formatEther(balance)} ETH`);
 
-  const minRequired = ethers.parseEther("0.02");
-  if (deployerBalance < minRequired) {
-    console.warn(
-      `Warning: Deployer balance is low (${ethers.formatEther(deployerBalance)} ETH). ` +
-        `Recommended >= 0.02 ETH for contract deployment + 3 x 0.005 ETH funding.`
-    );
+  // 1. Wdrożenie świeżego kontraktu
+  const artifactPath = path.join(rootDir, "artifacts", "contracts", "AssetRegistry.sol", "AssetRegistry.json");
+  if (!fs.existsSync(artifactPath)) {
+    throw new Error("Brak skompilowanego kontraktu. Uruchom najpierw: npx hardhat compile");
   }
+  const artifact = JSON.parse(fs.readFileSync(artifactPath, "utf8"));
 
-  // 1. Deploy fresh AssetRegistry contract
-  const artifact = JSON.parse(fs.readFileSync(ARTIFACT_PATH, "utf8"));
+  console.log("\n[1/4] Wdrażanie świeżego kontraktu AssetRegistry na Sepolii...");
   const factory = new ethers.ContractFactory(artifact.abi, artifact.bytecode, deployer);
-
-  console.log("\n[1/4] Deploying fresh AssetRegistry contract to Sepolia...");
   const contract = await factory.deploy();
-  const deployTx = contract.deploymentTransaction();
-  console.log(`Deploy tx submitted: ${deployTx.hash}`);
+  console.log(`Tx wdrożenia: ${contract.deploymentTransaction().hash}`);
   await contract.waitForDeployment();
 
   const contractAddress = await contract.getAddress();
-  const deployBlock = await contract.deployBlock();
-  console.log(`Contract deployed at: ${contractAddress}`);
-  console.log(`Deploy block        : ${deployBlock.toString()}`);
+  const deployReceipt = await contract.deploymentTransaction().wait();
+  const deployBlock = deployReceipt.blockNumber;
 
-  // 2. Sync ABI to frontend
-  fs.mkdirSync(path.dirname(FRONTEND_ABI_PATH), { recursive: true });
-  fs.writeFileSync(
-    FRONTEND_ABI_PATH,
-    JSON.stringify({ abi: artifact.abi }, null, 2) + "\n",
-    "utf8"
-  );
-  console.log(`\n[2/4] Synced ABI -> ${FRONTEND_ABI_PATH}`);
+  console.log(`Adres kontraktu : ${contractAddress}`);
+  console.log(`Blok wdrożenia  : ${deployBlock}`);
 
-  // 3. Save contract address & RPC config to root .env and frontend/.env
-  updateEnvFile(ENV_PATH, {
+  // 2. Synchronizacja ABI do frontendu
+  const abiDir = path.join(frontendDir, "src", "abi");
+  fs.mkdirSync(abiDir, { recursive: true });
+  fs.writeFileSync(path.join(abiDir, "AssetRegistry.json"), JSON.stringify(artifact.abi, null, 2), "utf8");
+  console.log("\n[2/4] Zsynchronizowano ABI -> frontend/src/abi/AssetRegistry.json");
+
+  // 3. Aktualizacja .env oraz frontend/.env
+  updateEnvFile(path.join(rootDir, ".env"), {
     CONTRACT_ADDRESS: contractAddress,
-    DEPLOY_BLOCK: deployBlock.toString(),
+    DEPLOY_BLOCK: String(deployBlock),
   });
-
-  updateEnvFile(FRONTEND_ENV_PATH, {
-    VITE_RPC_PRIMARY: rpcPrimary,
-    VITE_RPC_SECONDARY: rpcSecondary,
+  updateEnvFile(path.join(frontendDir, ".env"), {
+    VITE_RPC_PRIMARY: process.env.RPC_PRIMARY,
+    VITE_RPC_SECONDARY: process.env.RPC_SECONDARY,
     VITE_CONTRACT_ADDRESS: contractAddress,
-    VITE_DEPLOY_BLOCK: deployBlock.toString(),
-    VITE_CHAIN_ID: "11155111",
+    VITE_DEPLOY_BLOCK: String(deployBlock),
   });
-  console.log(`[3/4] Updated ${ENV_PATH} and ${FRONTEND_ENV_PATH}`);
+  console.log("[3/4] Zaktualizowano .env oraz frontend/.env");
 
-  // 4. Load or generate Alice, Bob, Charlie and fund each with 0.005 ETH
-  console.log("\n[4/4] Preparing and funding users (Alice, Bob, Charlie)...");
-  const users = loadOrCreateUsers(forceNewUsers);
-  const amountWei = ethers.parseEther(FUNDING_AMOUNT_ETH);
+  // 4. Zasilenie wyłącznie publicznych adresów użytkowników (bez dostępu Admina do ich kluczy prywatnych!)
+  console.log("\n[4/4] Zasilanie publicznych adresów użytkowników (Alice, Bob, Charlie)...");
+  const recipientsPath = path.join(rootDir, "recipients.json");
+  if (!fs.existsSync(recipientsPath)) {
+    // Tworzy szablon z dotychczasowymi adresami testowymi, jeśli plik jeszcze nie istnieje
+    const defaultRecipients = {
+      Alice: "0x946593A695c859faF7dB04bb2C5c337F75A245d0",
+      Bob: "0x16D2ACa0ED7A4bdC0667e11895b69e3E28ED5432",
+      Charlie: "0x2bFa25be4722c48Ef53aC63831E92F2b31FC39C7",
+    };
+    fs.writeFileSync(recipientsPath, JSON.stringify(defaultRecipients, null, 2), "utf8");
+    console.log("Utworzono plik publicznych adresów: recipients.json (Admin zna wyłącznie adresy publiczne).");
+  }
 
-  for (const user of users) {
-    console.log(`Sending ${FUNDING_AMOUNT_ETH} ETH to ${user.name} (${user.address})...`);
-    const tx = await deployer.sendTransaction({
-      to: user.address,
-      value: amountWei,
-    });
-    console.log(`  Tx submitted: ${tx.hash}`);
-    const receipt = await tx.wait();
-    const balance = await provider.getBalance(user.address);
-    console.log(
-      `  Confirmed in block ${receipt.blockNumber}. Balance: ${ethers.formatEther(balance)} ETH`
-    );
+  const recipients = JSON.parse(fs.readFileSync(recipientsPath, "utf8"));
+  const minBalance = ethers.parseEther("0.004");
+  const fundAmount = ethers.parseEther("0.005");
+
+  for (const [name, address] of Object.entries(recipients)) {
+    if (!ethers.isAddress(address)) {
+      console.warn(`Pominięto ${name} — nieprawidłowy adres: ${address}`);
+      continue;
+    }
+    const currentBal = await provider.getBalance(address);
+    if (currentBal >= minBalance) {
+      console.log(`- ${name} (${address}): saldo ${ethers.formatEther(currentBal)} ETH (wystarczające, pominięto przelew)`);
+    } else {
+      console.log(`- Wysyłanie 0.005 ETH do ${name} (${address})...`);
+      const tx = await deployer.sendTransaction({ to: address, value: fundAmount });
+      const rcpt = await tx.wait();
+      console.log(`  Potwierdzono w bloku ${rcpt.blockNumber}. Tx: ${tx.hash}`);
+    }
   }
 
   console.log("\n============================================================");
-  console.log("SETUP COMPLETE");
+  console.log("SETUP ZAKOŃCZONY POMYŚLNIE");
   console.log("============================================================");
-  console.log(`Contract Address : ${contractAddress}`);
-  console.log(`Deploy Block     : ${deployBlock.toString()}`);
-  console.log(`Users File       : ${USERS_PATH}`);
-  for (const user of users) {
-    console.log(`  - ${user.name.padEnd(7)} : ${user.address}`);
-  }
-  console.log("\nNext: Start the frontend (`npm run frontend:dev`) and import users.json in the UI.");
+  console.log("WAŻNE (R7/T7): Skrypt Administratora nie wygenerował ani nie zapisał żadnych kluczy prywatnych użytkowników.");
+  console.log("Każdy użytkownik (Alice, Bob, Charlie) generuje swój klucz lokalnie we własnym profilu przeglądarki / pliku portfela.");
 }
 
 main().catch((err) => {
-  console.error("\nSetup failed:", err.message || err);
+  console.error("\nBłąd setupu:", err.message || err);
   process.exit(1);
 });
