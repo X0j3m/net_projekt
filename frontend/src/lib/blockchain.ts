@@ -14,8 +14,29 @@ import type {
 
 export const ASSET_REGISTRY_ABI = AssetRegistryArtifact.abi;
 const STATUS_MAP: AssetStatus[] = ["ACTIVE", "REDEEMED"];
-/** transfer() with on-chain history uses ~90k gas; keep a safety margin. */
-const TRANSFER_GAS_LIMIT = 200000n;
+/**
+ * Gas limit used only for the deliberately invalid (unsigned) T7 transaction.
+ * Real transfers never use a hardcoded limit: gas costs differ between networks
+ * (e.g. Sepolia after the Glamsterdam fork / EIP-8037 charges much more for new
+ * storage slots than a local Hardhat node), so the limit is estimated by the RPC node.
+ */
+const UNSIGNED_TX_GAS_LIMIT = 500000n;
+
+/**
+ * Estimates gas for transfer(uuid, to) sent by `from`, using the network's own gas rules,
+ * plus a 30% safety margin. If the transfer would be rejected by the contract
+ * (e.g. sender is not the owner), the contract's revert reason is thrown BEFORE signing,
+ * so no nonce is wasted on a transaction that is bound to fail.
+ */
+async function estimateTransferGas(
+  provider: ethers.JsonRpcProvider,
+  from: string,
+  contractAddress: string,
+  data: string
+): Promise<bigint> {
+  const estimate = await provider.estimateGas({ from, to: contractAddress, data });
+  return (estimate * 13n) / 10n;
+}
 
 export function createProvider(rpcUrl: string, chainId = 11155111): ethers.JsonRpcProvider {
   if (!rpcUrl) {
@@ -496,11 +517,12 @@ export async function signRawTransferTx(params: {
   const iface = new ethers.Interface(ASSET_REGISTRY_ABI);
   const data = iface.encodeFunctionData("transfer", [params.uuid, params.to]);
 
-  const [nonce, feeData] = await Promise.all([
+  const [nonce, feeData, gasLimit] = await Promise.all([
     params.explicitNonce !== undefined
       ? Promise.resolve(params.explicitNonce)
       : provider.getTransactionCount(wallet.address, "pending"),
     provider.getFeeData(),
+    estimateTransferGas(provider, wallet.address, params.config.contractAddress, data),
   ]);
 
   const maxPriorityFeePerGas = feeData.maxPriorityFeePerGas ?? ethers.parseUnits("1.5", "gwei");
@@ -513,7 +535,7 @@ export async function signRawTransferTx(params: {
     chainId: params.config.chainId,
     to: params.config.contractAddress,
     nonce,
-    gasLimit: TRANSFER_GAS_LIMIT,
+    gasLimit,
     maxPriorityFeePerGas,
     maxFeePerGas,
     value: 0n,
@@ -544,7 +566,7 @@ export async function buildUnsignedTransferRawTx(params: {
     nonce: 0,
     maxPriorityFeePerGas: feeData.maxPriorityFeePerGas ?? ethers.parseUnits("1.5", "gwei"),
     maxFeePerGas: feeData.maxFeePerGas ?? ethers.parseUnits("20", "gwei"),
-    gasLimit: TRANSFER_GAS_LIMIT,
+    gasLimit: UNSIGNED_TX_GAS_LIMIT,
     to: params.config.contractAddress,
     value: 0n,
     data,
@@ -581,12 +603,19 @@ export async function prepareConflictTransactions(params: {
   const data1 = iface.encodeFunctionData("transfer", [params.uuid, params.bobAddress]);
   const data2 = iface.encodeFunctionData("transfer", [params.uuid, params.charlieAddress]);
 
+  // Both operations start from the same state, so each one alone is valid and can be estimated.
+  const [gas1, gas2] = await Promise.all([
+    estimateTransferGas(primaryProvider, wallet.address, params.config.contractAddress, data1),
+    estimateTransferGas(primaryProvider, wallet.address, params.config.contractAddress, data2),
+  ]);
+  const gasLimit = gas1 > gas2 ? gas1 : gas2;
+
   const raw1 = await wallet.signTransaction({
     type: 2,
     chainId: params.config.chainId,
     to: params.config.contractAddress,
     nonce,
-    gasLimit: TRANSFER_GAS_LIMIT,
+    gasLimit,
     maxPriorityFeePerGas: baseMaxPriority,
     maxFeePerGas: baseMaxFee,
     value: 0n,
@@ -598,7 +627,7 @@ export async function prepareConflictTransactions(params: {
     chainId: params.config.chainId,
     to: params.config.contractAddress,
     nonce,
-    gasLimit: TRANSFER_GAS_LIMIT,
+    gasLimit,
     maxPriorityFeePerGas: baseMaxPriority,
     maxFeePerGas: baseMaxFee,
     value: 0n,

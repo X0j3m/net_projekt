@@ -155,6 +155,8 @@ Otwórz aplikację w przeglądarce (domyślnie `http://localhost:5173`):
      - Wybierz `Klucz Charlie` (lub `Bob`) i kliknij **„Wyślij transfer podpisany przez Charlie”** → `REJECTED / FAILED` (`Only current owner can transfer`).
      - Sprawdź stan `A2` → nadal `Alice`.
   4. W sekcji **Generator surowej transakcji (Raw TX hex)** wpisz `A2`, odbiorcę `Bob`, kliknij **„Generuj i podpisz Raw TX (kluczem Alice)”** (zachowując wygenerowany hex w polu tekstowym), następnie kliknij **„Wyślij ten sam Raw TX”** → `SUCCESS`, `A2` należy teraz do `Bob`.
+     - Limit gazu podpisywanej transakcji jest **szacowany przez węzeł RPC** (+30% zapasu). Sepolia po forku Glamsterdam (EIP-8037) liczy zapis nowych slotów pamięci znacznie drożej niż lokalny Hardhat, więc sztywny limit gazu kończył się `out of gas`. Jeśli Alice nie jest właścicielem aktywa, podpis nie zostanie nawet utworzony (błąd kontraktu, np. `Only current owner can transfer`).
+     - Używaj aktywów zgodnie ze scenariuszem: `A2` dla T7/T8, `A5` dla T13/T14.
 - **T8 (Ponowne użycie autoryzacji)**:
   - Bez generowania nowego podpisu kliknij ponownie **„Wyślij ten sam Raw TX”** (wysyła identyczny hex z T7) → `REJECTED / FAILED` („Ta sama podpisana operacja … została już wykonana w bloku #…, nonce zużyty”). Aplikacja wykrywa replay przed wysłaniem, więc wynik jest jednoznaczny niezależnie od dostawcy RPC. Stan `A2` nadal `Bob`.
 
