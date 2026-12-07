@@ -9,6 +9,12 @@
       "anonymous": false,
       "inputs": [
         {
+          "indexed": true,
+          "internalType": "string",
+          "name": "uuidKey",
+          "type": "string"
+        },
+        {
           "indexed": false,
           "internalType": "string",
           "name": "uuid",
@@ -19,6 +25,12 @@
           "internalType": "address",
           "name": "to",
           "type": "address"
+        },
+        {
+          "indexed": false,
+          "internalType": "uint256",
+          "name": "opId",
+          "type": "uint256"
         },
         {
           "indexed": false,
@@ -34,6 +46,12 @@
       "anonymous": false,
       "inputs": [
         {
+          "indexed": true,
+          "internalType": "string",
+          "name": "uuidKey",
+          "type": "string"
+        },
+        {
           "indexed": false,
           "internalType": "string",
           "name": "uuid",
@@ -48,6 +66,12 @@
         {
           "indexed": false,
           "internalType": "uint256",
+          "name": "opId",
+          "type": "uint256"
+        },
+        {
+          "indexed": false,
+          "internalType": "uint256",
           "name": "timestamp",
           "type": "uint256"
         }
@@ -58,6 +82,12 @@
     {
       "anonymous": false,
       "inputs": [
+        {
+          "indexed": true,
+          "internalType": "string",
+          "name": "uuidKey",
+          "type": "string"
+        },
         {
           "indexed": false,
           "internalType": "string",
@@ -75,6 +105,12 @@
           "internalType": "address",
           "name": "to",
           "type": "address"
+        },
+        {
+          "indexed": false,
+          "internalType": "uint256",
+          "name": "opId",
+          "type": "uint256"
         },
         {
           "indexed": false,
@@ -181,6 +217,57 @@
           "type": "string"
         }
       ],
+      "name": "getHistory",
+      "outputs": [
+        {
+          "components": [
+            {
+              "internalType": "uint64",
+              "name": "opId",
+              "type": "uint64"
+            },
+            {
+              "internalType": "enum AssetRegistry.OpType",
+              "name": "opType",
+              "type": "uint8"
+            },
+            {
+              "internalType": "address",
+              "name": "from",
+              "type": "address"
+            },
+            {
+              "internalType": "address",
+              "name": "to",
+              "type": "address"
+            },
+            {
+              "internalType": "uint48",
+              "name": "blockNumber",
+              "type": "uint48"
+            },
+            {
+              "internalType": "uint40",
+              "name": "timestamp",
+              "type": "uint40"
+            }
+          ],
+          "internalType": "struct AssetRegistry.Operation[]",
+          "name": "",
+          "type": "tuple[]"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "string",
+          "name": "uuid",
+          "type": "string"
+        }
+      ],
       "name": "getOwner",
       "outputs": [
         {
@@ -208,6 +295,19 @@
       "name": "issue",
       "outputs": [],
       "stateMutability": "nonpayable",
+      "type": "function"
+    },
+    {
+      "inputs": [],
+      "name": "operationCount",
+      "outputs": [
+        {
+          "internalType": "uint64",
+          "name": "",
+          "type": "uint64"
+        }
+      ],
+      "stateMutability": "view",
       "type": "function"
     },
     {

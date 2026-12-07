@@ -38,6 +38,8 @@ export interface RegistryAssetsSnapshot {
 }
 
 export interface AssetHistoryEvent {
+  /** Unique operation identifier assigned on-chain by the contract (R9). */
+  opId: string;
   type: "ISSUE" | "TRANSFER" | "REDEEM";
   uuid: string;
   from: string | null;
@@ -45,8 +47,8 @@ export interface AssetHistoryEvent {
   owner: string | null;
   timestamp: number;
   blockNumber: number;
-  txHash: string;
-  logIndex: number;
+  /** Transaction hash (supplementary, attached from logs). */
+  txHash?: string;
 }
 
 export interface OperationResult {
@@ -69,6 +71,11 @@ export interface MultiRpcSnapshot {
   status?: AssetStatus | null;
   blockNumber?: number;
   finalizedBlockNumber?: number | null;
+  finalizedBlockHash?: string | null;
+  /** State read at the finalized block (T14). */
+  finalizedExists?: boolean;
+  finalizedOwner?: string;
+  finalizedStatus?: AssetStatus | null;
 }
 
 export interface ConflictPreparedPair {

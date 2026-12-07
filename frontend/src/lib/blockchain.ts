@@ -14,33 +14,100 @@ import type {
 
 export const ASSET_REGISTRY_ABI = AssetRegistryArtifact.abi;
 const STATUS_MAP: AssetStatus[] = ["ACTIVE", "REDEEMED"];
+/** transfer() with on-chain history uses ~90k gas; keep a safety margin. */
+const TRANSFER_GAS_LIMIT = 200000n;
 
 export function createProvider(rpcUrl: string, chainId = 11155111): ethers.JsonRpcProvider {
   if (!rpcUrl) {
     throw new Error("Brak skonfigurowanego adresu RPC.");
   }
-  return new ethers.JsonRpcProvider(rpcUrl, chainId, { staticNetwork: true });
+  // cacheTimeout: -1 disables ethers' 250 ms response cache, so a read issued right after
+  // a transaction (e.g. receipt or state check) never returns a stale value.
+  return new ethers.JsonRpcProvider(rpcUrl, chainId, { staticNetwork: true, cacheTimeout: -1 });
 }
 
-export function getActiveRpcInfo(config: NetworkConfig, simulatePrimaryOutage: boolean) {
-  if (simulatePrimaryOutage) {
-    if (!config.rpcSecondary) {
-      throw new Error(
-        "Symulacja awarii RPC #1 aktywna, ale RPC_SECONDARY nie jest skonfigurowane!"
-      );
-    }
+export interface ActiveRpcInfo {
+  label: string;
+  url: string;
+  /** true when the app is NOT using RPC #1 (simulated outage or automatic failover) */
+  failover: boolean;
+}
+
+const RPC_HEALTH_TIMEOUT_MS = 4000;
+const RPC_HEALTHY_TTL_MS = 10_000;
+const RPC_UNHEALTHY_TTL_MS = 30_000;
+const rpcHealthCache = new Map<string, { healthy: boolean; until: number }>();
+
+/** Marks an RPC endpoint as unavailable so the next operation fails over automatically. */
+export function markRpcUnhealthy(url: string): void {
+  if (url) rpcHealthCache.set(url, { healthy: false, until: Date.now() + RPC_UNHEALTHY_TTL_MS });
+}
+
+/** Returns true for errors caused by the RPC endpoint itself (not by contract logic). */
+export function isRpcConnectivityError(err: unknown): boolean {
+  const code = (err as { code?: unknown })?.code;
+  if (code === "NETWORK_ERROR" || code === "TIMEOUT" || code === "SERVER_ERROR") return true;
+  const msg = formatRpcError(err).toLowerCase();
+  return (
+    msg.includes("failed to fetch") ||
+    msg.includes("fetch failed") ||
+    msg.includes("network error") ||
+    msg.includes("econnrefused") ||
+    msg.includes("enotfound")
+  );
+}
+
+async function isRpcHealthy(url: string, chainId: number): Promise<boolean> {
+  if (!url) return false;
+  const cached = rpcHealthCache.get(url);
+  if (cached && cached.until > Date.now()) return cached.healthy;
+
+  const provider = createProvider(url, chainId);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      provider.getBlockNumber(),
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error("timeout")), RPC_HEALTH_TIMEOUT_MS);
+      }),
+    ]);
+    rpcHealthCache.set(url, { healthy: true, until: Date.now() + RPC_HEALTHY_TTL_MS });
+    return true;
+  } catch {
+    markRpcUnhealthy(url);
+    return false;
+  } finally {
+    if (timer) clearTimeout(timer);
+    provider.destroy();
+  }
+}
+
+/**
+ * R12: picks the RPC endpoint used for reads and writes.
+ * RPC #1 is used when it responds; if it is unreachable (or its outage is simulated),
+ * the application automatically continues through the independent RPC #2.
+ */
+export async function resolveActiveRpc(
+  config: NetworkConfig,
+  simulatePrimaryOutage: boolean
+): Promise<ActiveRpcInfo> {
+  if (!simulatePrimaryOutage && (await isRpcHealthy(config.rpcPrimary, config.chainId))) {
+    return { label: "RPC #1 (Primary)", url: config.rpcPrimary, failover: false };
+  }
+  if (await isRpcHealthy(config.rpcSecondary, config.chainId)) {
     return {
-      label: "RPC #2 (Secondary - Failover)",
+      label: simulatePrimaryOutage
+        ? "RPC #2 (Secondary — symulowana awaria RPC #1)"
+        : "RPC #2 (Secondary — automatyczny failover, RPC #1 nie odpowiada)",
       url: config.rpcSecondary,
+      failover: true,
     };
   }
-  if (!config.rpcPrimary) {
-    throw new Error("RPC_PRIMARY nie jest skonfigurowane.");
-  }
-  return {
-    label: "RPC #1 (Primary)",
-    url: config.rpcPrimary,
-  };
+  throw new Error(
+    simulatePrimaryOutage
+      ? "Symulacja awarii RPC #1 jest aktywna, a RPC #2 nie odpowiada lub nie jest skonfigurowane."
+      : "Żaden z punktów RPC (RPC #1, RPC #2) nie odpowiada. Sprawdź konfigurację i połączenie."
+  );
 }
 
 type RpcErrorLike = {
@@ -109,83 +176,72 @@ export function parseEthersError(err: unknown): string {
   return formatRpcError(err);
 }
 
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
+const ZERO_ADDRESS = ethers.ZeroAddress;
+const OP_TYPES: AssetHistoryEvent["type"][] = ["ISSUE", "TRANSFER", "REDEEM"];
 
-function isRateLimitError(err: unknown): boolean {
-  const error = err as RpcErrorLike;
-  const code = error?.info?.error?.code;
-  if (code === 429 || code === -32007) return true;
+type OnChainOperation = {
+  opId: bigint;
+  opType: bigint;
+  from: string;
+  to: string;
+  blockNumber: bigint;
+  timestamp: bigint;
+};
 
-  const combined = `${formatRpcError(err)} ${String(error?.message ?? "")} ${String(
-    error?.info?.responseStatus ?? ""
-  )}`.toLowerCase();
-
-  return (
-    combined.includes("429") ||
-    combined.includes("-32007") ||
-    combined.includes("rate limit") ||
-    combined.includes("request limit") ||
-    combined.includes("too many requests") ||
-    combined.includes("limit reached") ||
-    combined.includes("could not coalesce")
-  );
-}
-
-async function queryRangeWithRetry(
+/**
+ * R9: reads the full chronological history of an asset with a single contract call
+ * (getHistory), independently of how many blocks have passed since deployment.
+ * Transaction hashes are attached afterwards by querying logs of only the blocks
+ * that contain operations of this asset (indexed uuid topic).
+ */
+export async function readAssetHistory(
+  provider: ethers.JsonRpcProvider,
   contract: ethers.Contract,
-  filter: ethers.ContractEventName,
-  fromBlock: number,
-  toBlock: number,
-  maxRetries = 3,
-  retryDelayMs = 400
-): Promise<ethers.EventLog[]> {
-  for (let attempt = 0; ; attempt++) {
-    try {
-      const logs = await contract.queryFilter(filter, fromBlock, toBlock);
-      return logs.filter((l): l is ethers.EventLog => l instanceof ethers.EventLog);
-    } catch (err) {
-      if (isRateLimitError(err) && attempt < maxRetries) {
-        await sleep(retryDelayMs);
-        continue;
+  uuid: string
+): Promise<AssetHistoryEvent[]> {
+  const ops = (await contract.getHistory(uuid)) as OnChainOperation[];
+  const history: AssetHistoryEvent[] = ops.map((op) => {
+    const type = OP_TYPES[Number(op.opType)] ?? "TRANSFER";
+    const from = op.from === ZERO_ADDRESS ? null : op.from;
+    const to = op.to === ZERO_ADDRESS ? null : op.to;
+    return {
+      opId: op.opId.toString(),
+      type,
+      uuid,
+      from,
+      to,
+      owner: type === "REDEEM" ? from : to,
+      timestamp: Number(op.timestamp),
+      blockNumber: Number(op.blockNumber),
+    };
+  });
+
+  const uuidTopic = ethers.id(uuid);
+  const contractAddress = await contract.getAddress();
+  const blocks = [...new Set(history.map((h) => h.blockNumber))];
+  await Promise.all(
+    blocks.map(async (blockNumber) => {
+      try {
+        const logs = await provider.getLogs({
+          address: contractAddress,
+          topics: [null, uuidTopic],
+          fromBlock: blockNumber,
+          toBlock: blockNumber,
+        });
+        for (const log of logs) {
+          const parsed = contract.interface.parseLog(log);
+          if (!parsed) continue;
+          const opId = String(parsed.args.opId);
+          const entry = history.find((h) => h.opId === opId);
+          if (entry) entry.txHash = log.transactionHash;
+        }
+      } catch {
+        // txHash is supplementary; opId remains the unique operation identifier
       }
-      throw err;
-    }
-  }
-}
+    })
+  );
 
-export async function queryFilterChunked(
-  contract: ethers.Contract,
-  filter: ethers.ContractEventName,
-  fromBlock: number,
-  toBlock: number,
-  chunkSize = 5,
-  delayMs = 120
-): Promise<ethers.EventLog[]> {
-  const step = Math.max(1, Math.floor(chunkSize));
-  const startBlock = Math.max(0, Number(fromBlock));
-  const endBlock = Number(toBlock);
-  if (startBlock > endBlock) return [];
-
-  const allLogs: ethers.EventLog[] = [];
-  for (let currentStart = startBlock; currentStart <= endBlock; currentStart += step) {
-    const currentEnd = Math.min(currentStart + step - 1, endBlock);
-    const chunkLogs = await queryRangeWithRetry(
-      contract,
-      filter,
-      currentStart,
-      currentEnd,
-      3,
-      400
-    );
-    allLogs.push(...chunkLogs);
-    if (currentEnd < endBlock && delayMs > 0) {
-      await sleep(delayMs);
-    }
-  }
-
-  return allLogs;
+  return history;
 }
 
 export async function readAssetAndHistory(
@@ -198,7 +254,7 @@ export async function readAssetAndHistory(
   allUuids: string[];
   adminAddress: string;
 }> {
-  const rpcInfo = getActiveRpcInfo(config, simulatePrimaryOutage);
+  const rpcInfo = await resolveActiveRpc(config, simulatePrimaryOutage);
   const provider = createProvider(rpcInfo.url, config.chainId);
   const contract = new ethers.Contract(config.contractAddress, ASSET_REGISTRY_ABI, provider);
 
@@ -217,85 +273,7 @@ export async function readAssetAndHistory(
     status = STATUS_MAP[Number(rawStatus)] ?? null;
   }
 
-  let deployBlock = config.deployBlock;
-  if (!deployBlock) {
-    try {
-      deployBlock = Number(await contract.deployBlock());
-    } catch {
-      deployBlock = 0;
-    }
-  }
-
-  const issuedLogs = await queryFilterChunked(
-    contract,
-    contract.filters.AssetIssued(),
-    deployBlock,
-    blockNumber
-  );
-  const transferredLogs = await queryFilterChunked(
-    contract,
-    contract.filters.AssetTransferred(),
-    deployBlock,
-    blockNumber
-  );
-  const redeemedLogs = await queryFilterChunked(
-    contract,
-    contract.filters.AssetRedeemed(),
-    deployBlock,
-    blockNumber
-  );
-
-  const history: AssetHistoryEvent[] = [];
-
-  for (const log of issuedLogs) {
-    if (log.args.uuid !== uuid) continue;
-    history.push({
-      type: "ISSUE",
-      uuid: log.args.uuid,
-      from: null,
-      to: log.args.to,
-      owner: log.args.to,
-      timestamp: Number(log.args.timestamp),
-      blockNumber: log.blockNumber,
-      txHash: log.transactionHash,
-      logIndex: log.index,
-    });
-  }
-
-  for (const log of transferredLogs) {
-    if (log.args.uuid !== uuid) continue;
-    history.push({
-      type: "TRANSFER",
-      uuid: log.args.uuid,
-      from: log.args.from,
-      to: log.args.to,
-      owner: log.args.to,
-      timestamp: Number(log.args.timestamp),
-      blockNumber: log.blockNumber,
-      txHash: log.transactionHash,
-      logIndex: log.index,
-    });
-  }
-
-  for (const log of redeemedLogs) {
-    if (log.args.uuid !== uuid) continue;
-    history.push({
-      type: "REDEEM",
-      uuid: log.args.uuid,
-      from: log.args.owner,
-      to: null,
-      owner: log.args.owner,
-      timestamp: Number(log.args.timestamp),
-      blockNumber: log.blockNumber,
-      txHash: log.transactionHash,
-      logIndex: log.index,
-    });
-  }
-
-  history.sort((a, b) => {
-    if (a.blockNumber !== b.blockNumber) return a.blockNumber - b.blockNumber;
-    return a.logIndex - b.logIndex;
-  });
+  const history = exists ? await readAssetHistory(provider, contract, uuid) : [];
 
   return {
     state: {
@@ -319,7 +297,7 @@ export async function readAllContractAssets(
   config: NetworkConfig,
   simulatePrimaryOutage: boolean
 ): Promise<RegistryAssetsSnapshot> {
-  const rpcInfo = getActiveRpcInfo(config, simulatePrimaryOutage);
+  const rpcInfo = await resolveActiveRpc(config, simulatePrimaryOutage);
   const provider = createProvider(rpcInfo.url, config.chainId);
   const contract = new ethers.Contract(config.contractAddress, ASSET_REGISTRY_ABI, provider);
 
@@ -377,6 +355,29 @@ export async function readAssetSnapshotFromRpc(
       status = STATUS_MAP[Number(rawStatus)] ?? null;
     }
 
+    // T14: canonical state read at the FINALIZED block (cannot be reverted by a reorg)
+    let finalizedExists: boolean | undefined;
+    let finalizedOwner: string | undefined;
+    let finalizedStatus: AssetStatus | null | undefined;
+    if (finalizedBlock) {
+      const overrides = { blockTag: finalizedBlock.number };
+      try {
+        finalizedExists = (await contract.assetExists(uuid, overrides)) as boolean;
+        if (finalizedExists) {
+          const [, fOwner, fStatus] = (await contract.getAsset(uuid, overrides)) as [
+            string,
+            string,
+            bigint,
+          ];
+          finalizedOwner = fOwner;
+          finalizedStatus = STATUS_MAP[Number(fStatus)] ?? null;
+        }
+      } catch {
+        // e.g. contract not yet deployed at the finalized block
+        finalizedExists = false;
+      }
+    }
+
     return {
       sourceLabel,
       rpcUrl,
@@ -386,6 +387,10 @@ export async function readAssetSnapshotFromRpc(
       status,
       blockNumber,
       finalizedBlockNumber: finalizedBlock ? finalizedBlock.number : null,
+      finalizedBlockHash: finalizedBlock?.hash ?? null,
+      finalizedExists,
+      finalizedOwner,
+      finalizedStatus,
     };
   } catch (err) {
     return {
@@ -397,6 +402,86 @@ export async function readAssetSnapshotFromRpc(
   }
 }
 
+/**
+ * T8: detects re-submission of an already used signed operation BEFORE sending it,
+ * so the UI always reports REJECTED (some RPC providers return the existing tx hash
+ * without an error when the same raw transaction is sent again).
+ * Returns a human readable reason, or null when the transaction has not been used yet.
+ */
+export async function detectReplay(
+  provider: ethers.JsonRpcProvider,
+  rawHex: string
+): Promise<string | null> {
+  let tx: ethers.Transaction;
+  try {
+    tx = ethers.Transaction.from(rawHex);
+  } catch {
+    return null; // malformed tx - let the node reject it
+  }
+  let from: string | null = null;
+  try {
+    from = tx.from;
+  } catch {
+    from = null;
+  }
+  if (!from || !tx.hash) return null;
+
+  const [receipt, known, confirmedNonce] = await Promise.all([
+    provider.getTransactionReceipt(tx.hash),
+    provider.getTransaction(tx.hash),
+    provider.getTransactionCount(from, "latest"),
+  ]);
+  if (receipt) {
+    return `Ta sama podpisana operacja (txHash ${tx.hash}) została już wykonana w bloku #${receipt.blockNumber}. Nonce ${tx.nonce} konta ${from} jest zużyty — ponowne przesłanie odrzucone (ochrona przed replay).`;
+  }
+  if (known) {
+    return `Ta sama podpisana operacja (txHash ${tx.hash}) została już przesłana i oczekuje na zatwierdzenie — duplikat odrzucony (ochrona przed replay).`;
+  }
+  if (tx.nonce < confirmedNonce) {
+    return `Nonce ${tx.nonce} konta ${from} został już zużyty (aktualny nonce: ${confirmedNonce}) — operacja nie może zostać wykonana ponownie (ochrona przed replay).`;
+  }
+  return null;
+}
+
+/** T13/T14: re-reads receipts of both conflicting transactions (used when refreshing). */
+export async function refreshConflictReceipts(
+  config: NetworkConfig,
+  pair: ConflictPreparedPair
+): Promise<{
+  tx1ReceiptStatus: ConflictExecutionResult["tx1ReceiptStatus"];
+  tx2ReceiptStatus: ConflictExecutionResult["tx2ReceiptStatus"];
+  tx1Block?: number;
+  tx2Block?: number;
+}> {
+  const read = async (hash: string) => {
+    for (const url of [config.rpcPrimary, config.rpcSecondary]) {
+      if (!url) continue;
+      try {
+        const r = await createProvider(url, config.chainId).getTransactionReceipt(hash);
+        if (r) return r;
+      } catch {
+        // try the other RPC
+      }
+    }
+    return null;
+  };
+  const [r1, r2] = await Promise.all([read(pair.tx1Hash), read(pair.tx2Hash)]);
+  const status = (
+    r: ethers.TransactionReceipt | null,
+    other: ethers.TransactionReceipt | null
+  ): ConflictExecutionResult["tx1ReceiptStatus"] => {
+    if (r) return r.status === 1 ? "MINED_SUCCESS" : "MINED_REVERT";
+    if (other) return "DROPPED_OR_REPLACED";
+    return "PENDING";
+  };
+  return {
+    tx1ReceiptStatus: status(r1, r2),
+    tx2ReceiptStatus: status(r2, r1),
+    tx1Block: r1?.blockNumber,
+    tx2Block: r2?.blockNumber,
+  };
+}
+
 export async function signRawTransferTx(params: {
   privateKey: string;
   config: NetworkConfig;
@@ -405,7 +490,7 @@ export async function signRawTransferTx(params: {
   simulatePrimaryOutage: boolean;
   explicitNonce?: number;
 }): Promise<{ rawHex: string; nonce: number; txHash: string; from: string }> {
-  const rpcInfo = getActiveRpcInfo(params.config, params.simulatePrimaryOutage);
+  const rpcInfo = await resolveActiveRpc(params.config, params.simulatePrimaryOutage);
   const provider = createProvider(rpcInfo.url, params.config.chainId);
   const wallet = new ethers.Wallet(params.privateKey, provider);
   const iface = new ethers.Interface(ASSET_REGISTRY_ABI);
@@ -428,7 +513,7 @@ export async function signRawTransferTx(params: {
     chainId: params.config.chainId,
     to: params.config.contractAddress,
     nonce,
-    gasLimit: 120000n,
+    gasLimit: TRANSFER_GAS_LIMIT,
     maxPriorityFeePerGas,
     maxFeePerGas,
     value: 0n,
@@ -445,7 +530,7 @@ export async function buildUnsignedTransferRawTx(params: {
   to: string;
   simulatePrimaryOutage: boolean;
 }): Promise<string> {
-  const rpcInfo = getActiveRpcInfo(params.config, params.simulatePrimaryOutage);
+  const rpcInfo = await resolveActiveRpc(params.config, params.simulatePrimaryOutage);
   const provider = createProvider(rpcInfo.url, params.config.chainId);
   const iface = new ethers.Interface(ASSET_REGISTRY_ABI);
   const data = iface.encodeFunctionData("transfer", [params.uuid, params.to]);
@@ -459,7 +544,7 @@ export async function buildUnsignedTransferRawTx(params: {
     nonce: 0,
     maxPriorityFeePerGas: feeData.maxPriorityFeePerGas ?? ethers.parseUnits("1.5", "gwei"),
     maxFeePerGas: feeData.maxFeePerGas ?? ethers.parseUnits("20", "gwei"),
-    gasLimit: 120000n,
+    gasLimit: TRANSFER_GAS_LIMIT,
     to: params.config.contractAddress,
     value: 0n,
     data,
@@ -501,7 +586,7 @@ export async function prepareConflictTransactions(params: {
     chainId: params.config.chainId,
     to: params.config.contractAddress,
     nonce,
-    gasLimit: 120000n,
+    gasLimit: TRANSFER_GAS_LIMIT,
     maxPriorityFeePerGas: baseMaxPriority,
     maxFeePerGas: baseMaxFee,
     value: 0n,
@@ -513,7 +598,7 @@ export async function prepareConflictTransactions(params: {
     chainId: params.config.chainId,
     to: params.config.contractAddress,
     nonce,
-    gasLimit: 120000n,
+    gasLimit: TRANSFER_GAS_LIMIT,
     maxPriorityFeePerGas: baseMaxPriority,
     maxFeePerGas: baseMaxFee,
     value: 0n,

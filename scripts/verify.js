@@ -20,9 +20,10 @@ const FRONTEND_ABI_PATH = path.join(
   "abi",
   "AssetRegistry.json"
 );
-const USERS_PATH = path.join(ROOT_DIR, "users.json");
+const ADDRESSES_PATH = path.join(ROOT_DIR, "addresses.json");
 
 const STATUS_LABELS = ["ACTIVE", "REDEEMED"];
+const OP_TYPES = ["ISSUE", "TRANSFER", "REDEEM"];
 
 function readEnvFallback(filePath, key) {
   if (!fs.existsSync(filePath)) return undefined;
@@ -50,18 +51,14 @@ function loadAbi() {
 
 function loadAddressLabels() {
   const labels = new Map();
-  if (fs.existsSync(USERS_PATH)) {
+  if (fs.existsSync(ADDRESSES_PATH)) {
     try {
-      const data = JSON.parse(fs.readFileSync(USERS_PATH, "utf8"));
-      if (Array.isArray(data.users)) {
-        for (const u of data.users) {
-          if (u.address && u.name) {
-            labels.set(u.address.toLowerCase(), u.name);
-          }
-        }
+      const data = JSON.parse(fs.readFileSync(ADDRESSES_PATH, "utf8"));
+      for (const [name, address] of Object.entries(data)) {
+        if (typeof address === "string") labels.set(address.toLowerCase(), name);
       }
     } catch {
-      // Ignore invalid users.json
+      // Ignore invalid addresses.json
     }
   }
   return labels;
@@ -73,177 +70,141 @@ function formatAddr(addr, labels) {
   return label ? `${addr} (${label})` : addr;
 }
 
-async function sleep(ms) {
-  return new Promise((resolve) => setTimeout(resolve, ms));
+function parseArgs(argv) {
+  const args = { positional: [], rpc: "secondary" };
+  for (let i = 0; i < argv.length; i++) {
+    if (argv[i] === "--rpc") args.rpc = argv[++i];
+    else if (argv[i].startsWith("--rpc=")) args.rpc = argv[i].slice(6);
+    else args.positional.push(argv[i]);
+  }
+  return args;
 }
 
-async function queryRangeWithRetry(contract, filter, fromBlock, toBlock, maxRetries = 4) {
-  for (let attempt = 0; ; attempt++) {
-    try {
-      return await contract.queryFilter(filter, fromBlock, toBlock);
-    } catch (err) {
-      const msg = String(err?.message || err).toLowerCase();
-      const isRateLimit =
-        msg.includes("429") ||
-        msg.includes("-32007") ||
-        msg.includes("rate limit") ||
-        msg.includes("request limit") ||
-        msg.includes("too many requests");
-      if (isRateLimit && attempt < maxRetries) {
-        await sleep(1000 * (attempt + 1));
-        continue;
-      }
-      throw err;
-    }
-  }
+function resolveRpc(choice) {
+  const primary = process.env.RPC_PRIMARY || readEnvFallback(FRONTEND_ENV_PATH, "VITE_RPC_PRIMARY");
+  const secondary =
+    process.env.RPC_SECONDARY || readEnvFallback(FRONTEND_ENV_PATH, "VITE_RPC_SECONDARY");
+  if (!choice || choice === "secondary") return { label: "RPC_SECONDARY", url: secondary };
+  if (choice === "primary") return { label: "RPC_PRIMARY", url: primary };
+  return { label: "custom RPC", url: choice };
 }
 
-async function queryFilterChunked(contract, filter, fromBlock, toBlock, chunkSize = 5) {
-  const step = Math.max(1, Math.floor(chunkSize));
-  const startBlock = Math.max(0, Number(fromBlock));
-  const endBlock = Number(toBlock);
-  if (startBlock > endBlock) return [];
-
-  const totalChunks = Math.ceil((endBlock - startBlock + 1) / step);
-  const concurrency = Math.min(3, totalChunks);
-  const chunkResults = new Array(totalChunks);
-  let nextChunkIndex = 0;
-
-  async function worker() {
-    while (nextChunkIndex < totalChunks) {
-      const idx = nextChunkIndex++;
-      const currentStart = startBlock + idx * step;
-      const currentEnd = Math.min(currentStart + step - 1, endBlock);
-      chunkResults[idx] = await queryRangeWithRetry(contract, filter, currentStart, currentEnd);
-      if (nextChunkIndex < totalChunks) {
-        await sleep(200);
-      }
-    }
-  }
-
-  await Promise.all(Array.from({ length: concurrency }, () => worker()));
-  return chunkResults.flat();
+async function readState(contract, uuid, blockTag) {
+  const overrides = blockTag !== undefined ? { blockTag } : {};
+  const exists = await contract.assetExists(uuid, overrides);
+  if (!exists) return { exists: false };
+  const [, owner, statusCode] = await contract.getAsset(uuid, overrides);
+  return { exists: true, owner, status: STATUS_LABELS[Number(statusCode)] || `UNKNOWN(${statusCode})` };
 }
 
 async function main() {
-  const uuid = process.argv[2];
+  const args = parseArgs(process.argv.slice(2));
+  const uuid = args.positional[0];
   if (!uuid) {
-    console.error("Usage: node scripts/verify.js <uuid> [contractAddress]");
+    console.error(
+      "Usage: node scripts/verify.js <uuid> [contractAddress] [--rpc primary|secondary|<url>]"
+    );
     process.exit(1);
   }
 
-  const rpcSecondary =
-    process.env.RPC_SECONDARY || readEnvFallback(FRONTEND_ENV_PATH, "VITE_RPC_SECONDARY");
+  const rpc = resolveRpc(args.rpc);
   const contractAddress =
-    process.argv[3] ||
+    args.positional[1] ||
     process.env.CONTRACT_ADDRESS ||
     readEnvFallback(FRONTEND_ENV_PATH, "VITE_CONTRACT_ADDRESS");
 
-  if (!rpcSecondary || rpcSecondary.includes("YOUR_INFURA_KEY")) {
-    throw new Error("RPC_SECONDARY is missing or invalid in .env");
+  if (!rpc.url || rpc.url.includes("YOUR_")) {
+    throw new Error(`${rpc.label} is missing or invalid (.env or --rpc <url>)`);
   }
   if (!contractAddress || !ethers.isAddress(contractAddress)) {
     throw new Error("CONTRACT_ADDRESS is missing or invalid in .env");
   }
 
-  const provider = new ethers.JsonRpcProvider(rpcSecondary);
-  const network = await provider.getNetwork();
-  const latestBlock = await provider.getBlockNumber();
+  const provider = new ethers.JsonRpcProvider(rpc.url);
+  const [network, latestBlock, finalizedBlock] = await Promise.all([
+    provider.getNetwork(),
+    provider.getBlockNumber(),
+    provider.getBlock("finalized").catch(() => null),
+  ]);
 
   const abi = loadAbi();
   const contract = new ethers.Contract(contractAddress, abi, provider);
   const labels = loadAddressLabels();
-
   const admin = await contract.admin();
   labels.set(admin.toLowerCase(), "Admin");
 
-  const deployBlockEnv =
-    process.env.DEPLOY_BLOCK || readEnvFallback(FRONTEND_ENV_PATH, "VITE_DEPLOY_BLOCK");
-  let deployBlock = deployBlockEnv ? Number(deployBlockEnv) : 0;
-  try {
-    const onChainDeployBlock = await contract.deployBlock();
-    deployBlock = Number(onChainDeployBlock);
-  } catch {
-    // Fallback to env deploy block
-  }
-
   console.log("============================================================");
-  console.log("INDEPENDENT ASSET VERIFICATION (Test T10 - RPC_SECONDARY)");
+  console.log("INDEPENDENT ASSET VERIFICATION (direct RPC read, no frontend)");
   console.log("============================================================");
-  console.log(`RPC_SECONDARY    : ${rpcSecondary}`);
+  console.log(`RPC              : ${rpc.label} (${rpc.url})`);
   console.log(`Chain ID         : ${network.chainId.toString()}`);
   console.log(`Latest Block     : ${latestBlock}`);
+  if (finalizedBlock) {
+    console.log(`Finalized Block  : ${finalizedBlock.number} (hash ${finalizedBlock.hash})`);
+  }
   console.log(`Contract Address : ${contractAddress}`);
-  console.log(`Deploy Block     : ${deployBlock}`);
   console.log(`Queried UUID     : ${uuid}`);
   console.log("------------------------------------------------------------");
 
-  const exists = await contract.assetExists(uuid);
-  if (!exists) {
+  const latest = await readState(contract, uuid);
+  if (!latest.exists) {
     console.log(`Asset "${uuid}" DOES NOT EXIST on chain (at block ${latestBlock}).`);
     process.exit(0);
   }
+  console.log(`Owner  (latest)    : ${formatAddr(latest.owner, labels)}`);
+  console.log(`Status (latest)    : ${latest.status}`);
 
-  const [assetUuid, owner, statusCode] = await contract.getAsset(uuid);
-  const statusText = STATUS_LABELS[Number(statusCode)] || `UNKNOWN(${statusCode})`;
-
-  console.log(`UUID             : ${assetUuid}`);
-  console.log(`Owner            : ${formatAddr(owner, labels)}`);
-  console.log(`Status           : ${statusText}`);
-  console.log("------------------------------------------------------------");
-  console.log("Chronological Event History:");
-
-  const issuedLogs = await queryFilterChunked(
-    contract,
-    contract.filters.AssetIssued(),
-    deployBlock,
-    latestBlock
-  );
-  const transferredLogs = await queryFilterChunked(
-    contract,
-    contract.filters.AssetTransferred(),
-    deployBlock,
-    latestBlock
-  );
-  const redeemedLogs = await queryFilterChunked(
-    contract,
-    contract.filters.AssetRedeemed(),
-    deployBlock,
-    latestBlock
-  );
-
-  const events = [...issuedLogs, ...transferredLogs, ...redeemedLogs]
-    .filter((log) => log.args && log.args.uuid === uuid)
-    .sort((a, b) => {
-      if (a.blockNumber !== b.blockNumber) return a.blockNumber - b.blockNumber;
-      if (a.transactionIndex !== b.transactionIndex) {
-        return a.transactionIndex - b.transactionIndex;
-      }
-      return a.index - b.index;
-    });
-
-  if (events.length === 0) {
-    console.log("  No events found.");
-  } else {
-    events.forEach((ev, idx) => {
-      const name = ev.fragment.name;
-      const ts = Number(ev.args.timestamp);
-      const iso = new Date(ts * 1000).toISOString();
-      if (name === "AssetIssued") {
-        console.log(
-          `  #${idx + 1} [ISSUE]    uuid=${ev.args.uuid} | to=${formatAddr(ev.args.to, labels)} | time=${iso} | block=${ev.blockNumber} | txHash=${ev.transactionHash}`
-        );
-      } else if (name === "AssetTransferred") {
-        console.log(
-          `  #${idx + 1} [TRANSFER] uuid=${ev.args.uuid} | from=${formatAddr(ev.args.from, labels)} -> to=${formatAddr(ev.args.to, labels)} | time=${iso} | block=${ev.blockNumber} | txHash=${ev.transactionHash}`
-        );
-      } else if (name === "AssetRedeemed") {
-        console.log(
-          `  #${idx + 1} [REDEEM]   uuid=${ev.args.uuid} | owner=${formatAddr(ev.args.owner, labels)} | time=${iso} | block=${ev.blockNumber} | txHash=${ev.transactionHash}`
-        );
-      }
-    });
+  if (finalizedBlock) {
+    let fin;
+    try {
+      fin = await readState(contract, uuid, finalizedBlock.number);
+    } catch {
+      fin = { exists: false };
+    }
+    if (fin.exists) {
+      console.log(`Owner  (finalized) : ${formatAddr(fin.owner, labels)}`);
+      console.log(`Status (finalized) : ${fin.status}`);
+    } else {
+      console.log("Finalized state    : asset not yet included in a finalized block");
+    }
   }
+
+  console.log("------------------------------------------------------------");
+  console.log("Chronological operation history (on-chain getHistory):");
+
+  const ops = await contract.getHistory(uuid);
+  const txHashes = new Map();
+  const blocks = [...new Set(ops.map((op) => Number(op.blockNumber)))];
+  for (const blockNumber of blocks) {
+    try {
+      const logs = await provider.getLogs({
+        address: contractAddress,
+        topics: [null, ethers.id(uuid)],
+        fromBlock: blockNumber,
+        toBlock: blockNumber,
+      });
+      for (const log of logs) {
+        const parsed = contract.interface.parseLog(log);
+        if (parsed) txHashes.set(String(parsed.args.opId), log.transactionHash);
+      }
+    } catch {
+      // txHash is supplementary
+    }
+  }
+
+  if (ops.length === 0) {
+    console.log("  No operations found.");
+  }
+  ops.forEach((op, idx) => {
+    const type = OP_TYPES[Number(op.opType)] || "UNKNOWN";
+    const from = op.from === ethers.ZeroAddress ? "-" : formatAddr(op.from, labels);
+    const to = op.to === ethers.ZeroAddress ? "-" : formatAddr(op.to, labels);
+    const iso = new Date(Number(op.timestamp) * 1000).toISOString();
+    const txHash = txHashes.get(op.opId.toString()) || "-";
+    console.log(
+      `  #${idx + 1} [${type.padEnd(8)}] opId=${op.opId} | uuid=${uuid} | from=${from} | to=${to} | block=${op.blockNumber} | time=${iso} | txHash=${txHash}`
+    );
+  });
   console.log("============================================================");
 }
 

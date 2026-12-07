@@ -6,7 +6,7 @@ require("dotenv").config({ path: path.resolve(__dirname, "..", ".env") });
 const ROOT_DIR = path.resolve(__dirname, "..");
 const ENV_PATH = path.join(ROOT_DIR, ".env");
 const FRONTEND_ENV_PATH = path.join(ROOT_DIR, "frontend", ".env");
-const USERS_PATH = path.join(ROOT_DIR, "users.json");
+const ADDRESSES_PATH = path.join(ROOT_DIR, "addresses.json");
 const ARTIFACT_PATH = path.join(
   ROOT_DIR,
   "artifacts",
@@ -23,7 +23,8 @@ const FRONTEND_ABI_PATH = path.join(
 );
 
 const SEPOLIA_CHAIN_ID = 11155111n;
-const FUNDING_AMOUNT_ETH = "0.005";
+// Target balance for each user (only the missing difference is sent). Override with FUNDING_ETH in .env.
+const FUNDING_AMOUNT_ETH = process.env.FUNDING_ETH || "0.02";
 
 function updateEnvFile(filePath, updates) {
   let content = fs.existsSync(filePath) ? fs.readFileSync(filePath, "utf8") : "";
@@ -54,43 +55,30 @@ function updateEnvFile(filePath, updates) {
   fs.writeFileSync(filePath, updatedLines.join("\n").replace(/\n+$/, "") + "\n", "utf8");
 }
 
-function loadOrCreateUsers(forceNew) {
-  if (!forceNew && fs.existsSync(USERS_PATH)) {
-    const raw = JSON.parse(fs.readFileSync(USERS_PATH, "utf8"));
-    if (
-      raw &&
-      Array.isArray(raw.users) &&
-      raw.users.length === 3 &&
-      raw.users.every((u) => u.name && u.address && u.privateKey)
-    ) {
-      console.log(`Loaded existing users from ${USERS_PATH}`);
-      return raw.users;
-    }
+/**
+ * R7: the admin script never generates nor reads users' private keys.
+ * It only reads PUBLIC addresses produced by `node scripts/keygen.js <name>`.
+ */
+function loadUserAddresses() {
+  if (!fs.existsSync(ADDRESSES_PATH)) {
+    throw new Error(
+      `${ADDRESSES_PATH} not found. Each user must first generate their own key:\n` +
+        "  node scripts/keygen.js alice\n  node scripts/keygen.js bob\n  node scripts/keygen.js charlie"
+    );
   }
-
+  const raw = JSON.parse(fs.readFileSync(ADDRESSES_PATH, "utf8"));
   const names = ["Alice", "Bob", "Charlie"];
-  const users = names.map((name) => {
-    const wallet = ethers.Wallet.createRandom();
-    return {
-      name,
-      address: wallet.address,
-      privateKey: wallet.privateKey,
-    };
-  });
-
-  const payload = {
-    generatedAt: new Date().toISOString(),
-    network: "sepolia",
-    chainId: Number(SEPOLIA_CHAIN_ID),
-    users,
-  };
-  fs.writeFileSync(USERS_PATH, JSON.stringify(payload, null, 2) + "\n", "utf8");
-  console.log(`Generated new wallets for Alice, Bob, Charlie -> ${USERS_PATH}`);
-  return users;
+  const missing = names.filter((n) => !raw[n] || !ethers.isAddress(raw[n]));
+  if (missing.length > 0) {
+    throw new Error(
+      `Missing/invalid addresses for: ${missing.join(", ")}. Run: ` +
+        missing.map((n) => `node scripts/keygen.js ${n.toLowerCase()}`).join(" && ")
+    );
+  }
+  return names.map((name) => ({ name, address: ethers.getAddress(raw[name]) }));
 }
 
 async function main() {
-  const forceNewUsers = process.argv.includes("--new-users");
   const rpcPrimary = process.env.RPC_PRIMARY;
   const rpcSecondary = process.env.RPC_SECONDARY || "";
   const deployerKey = process.env.DEPLOYER_PRIVATE_KEY;
@@ -104,6 +92,9 @@ async function main() {
   if (!deployerKey || !/^0x[0-9a-fA-F]{64}$/.test(deployerKey) || /^0x0+$/.test(deployerKey)) {
     throw new Error("DEPLOYER_PRIVATE_KEY is missing or invalid in .env");
   }
+  // Fail fast before deploying anything if users have not generated their keys yet
+  const users = loadUserAddresses();
+
   if (!fs.existsSync(ARTIFACT_PATH)) {
     throw new Error(
       `Compiled artifact not found at ${ARTIFACT_PATH}. Run "npm run compile" first.`
@@ -118,21 +109,24 @@ async function main() {
     );
   }
 
-  const deployer = new ethers.Wallet(deployerKey, provider);
-  const deployerBalance = await provider.getBalance(deployer.address);
+  // NonceManager tracks the deployer's nonce locally, so consecutive transactions
+  // (deploy + 3 funding transfers) never reuse a stale nonce returned by the RPC.
+  const deployerWallet = new ethers.Wallet(deployerKey, provider);
+  const deployer = new ethers.NonceManager(deployerWallet);
+  const deployerBalance = await provider.getBalance(deployerWallet.address);
   console.log("============================================================");
   console.log("AssetRegistry Demo Setup (Ethereum Sepolia - Chain ID 11155111)");
   console.log("============================================================");
-  console.log(`Admin / Deployer : ${deployer.address}`);
+  console.log(`Admin / Deployer : ${deployerWallet.address}`);
   console.log(`Deployer Balance : ${ethers.formatEther(deployerBalance)} ETH`);
   console.log(`RPC_PRIMARY      : ${rpcPrimary}`);
   console.log(`RPC_SECONDARY    : ${rpcSecondary || "(not set)"}`);
 
-  const minRequired = ethers.parseEther("0.02");
+  const minRequired = ethers.parseEther("0.01") + ethers.parseEther(FUNDING_AMOUNT_ETH) * 3n;
   if (deployerBalance < minRequired) {
     console.warn(
       `Warning: Deployer balance is low (${ethers.formatEther(deployerBalance)} ETH). ` +
-        `Recommended >= 0.02 ETH for contract deployment + 3 x 0.005 ETH funding.`
+        `Recommended >= ${ethers.formatEther(minRequired)} ETH for contract deployment + 3 x ${FUNDING_AMOUNT_ETH} ETH funding.`
     );
   }
 
@@ -175,20 +169,25 @@ async function main() {
   });
   console.log(`[3/4] Updated ${ENV_PATH} and ${FRONTEND_ENV_PATH}`);
 
-  // 4. Load or generate Alice, Bob, Charlie and fund each with 0.005 ETH
-  console.log("\n[4/4] Preparing and funding users (Alice, Bob, Charlie)...");
-  const users = loadOrCreateUsers(forceNewUsers);
-  const amountWei = ethers.parseEther(FUNDING_AMOUNT_ETH);
+  // 4. Top up Alice, Bob and Charlie (addresses only - their keys stay with them)
+  console.log(`\n[4/4] Funding users up to ${FUNDING_AMOUNT_ETH} ETH each (addresses from addresses.json)...`);
+  const targetWei = ethers.parseEther(FUNDING_AMOUNT_ETH);
 
   for (const user of users) {
-    console.log(`Sending ${FUNDING_AMOUNT_ETH} ETH to ${user.name} (${user.address})...`);
+    const current = await provider.getBalance(user.address);
+    if (current >= targetWei) {
+      console.log(`${user.name} (${user.address}) already has ${ethers.formatEther(current)} ETH - skipping.`);
+      continue;
+    }
+    const amountWei = targetWei - current;
+    console.log(`Sending ${ethers.formatEther(amountWei)} ETH to ${user.name} (${user.address})...`);
     const tx = await deployer.sendTransaction({
       to: user.address,
       value: amountWei,
     });
     console.log(`  Tx submitted: ${tx.hash}`);
     const receipt = await tx.wait();
-    const balance = await provider.getBalance(user.address);
+    const balance = await provider.getBalance(user.address, receipt.blockNumber);
     console.log(
       `  Confirmed in block ${receipt.blockNumber}. Balance: ${ethers.formatEther(balance)} ETH`
     );
@@ -199,11 +198,11 @@ async function main() {
   console.log("============================================================");
   console.log(`Contract Address : ${contractAddress}`);
   console.log(`Deploy Block     : ${deployBlock.toString()}`);
-  console.log(`Users File       : ${USERS_PATH}`);
+  console.log(`Addresses File   : ${ADDRESSES_PATH}`);
   for (const user of users) {
     console.log(`  - ${user.name.padEnd(7)} : ${user.address}`);
   }
-  console.log("\nNext: Start the frontend (`npm run frontend:dev`) and import users.json in the UI.");
+  console.log("\nNext: start the frontend (`npm run frontend:dev`); each user loads their own keys/<name>.json in the UI.");
 }
 
 main().catch((err) => {

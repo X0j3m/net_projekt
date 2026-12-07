@@ -5,11 +5,21 @@ pragma solidity ^0.8.24;
  * @title AssetRegistry
  * @notice Decentralized registry for unique digital assets (e.g., event tickets)
  *         satisfying requirements R1-R14 on Ethereum Sepolia.
+ * @dev    The full chronological history of every asset (R9) is kept on-chain and can be
+ *         read with a single call to getHistory(uuid), independently of how many blocks
+ *         have passed since deployment. Events carry an indexed uuid topic so that logs
+ *         of a single asset can be filtered by RPC nodes.
  */
 contract AssetRegistry {
     enum Status {
         ACTIVE,
         REDEEMED
+    }
+
+    enum OpType {
+        ISSUE,
+        TRANSFER,
+        REDEEM
     }
 
     struct Asset {
@@ -18,19 +28,68 @@ contract AssetRegistry {
         Status status;
     }
 
+    /// @notice Single entry of the asset history (R9).
+    /// @dev Packed into two storage slots to keep gas costs low.
+    struct Operation {
+        uint64 opId; // unique operation identifier (global, strictly increasing)
+        OpType opType;
+        address from; // previous owner (address(0) for ISSUE)
+        address to; // new owner (address(0) for REDEEM)
+        uint48 blockNumber;
+        uint40 timestamp;
+    }
+
     address public immutable admin;
     uint256 public immutable deployBlock;
 
     mapping(string => Asset) private assets;
+    mapping(string => Operation[]) private histories;
     string[] private assetIds;
+    uint64 public operationCount;
 
-    event AssetIssued(string uuid, address indexed to, uint256 timestamp);
-    event AssetTransferred(string uuid, address indexed from, address indexed to, uint256 timestamp);
-    event AssetRedeemed(string uuid, address indexed owner, uint256 timestamp);
+    event AssetIssued(
+        string indexed uuidKey,
+        string uuid,
+        address indexed to,
+        uint256 opId,
+        uint256 timestamp
+    );
+    event AssetTransferred(
+        string indexed uuidKey,
+        string uuid,
+        address indexed from,
+        address indexed to,
+        uint256 opId,
+        uint256 timestamp
+    );
+    event AssetRedeemed(
+        string indexed uuidKey,
+        string uuid,
+        address indexed owner,
+        uint256 opId,
+        uint256 timestamp
+    );
 
     constructor() {
         admin = msg.sender;
         deployBlock = block.number;
+    }
+
+    function _record(string calldata uuid, OpType opType, address from, address to)
+        private
+        returns (uint64 opId)
+    {
+        opId = ++operationCount;
+        histories[uuid].push(
+            Operation({
+                opId: opId,
+                opType: opType,
+                from: from,
+                to: to,
+                blockNumber: uint48(block.number),
+                timestamp: uint40(block.timestamp)
+            })
+        );
     }
 
     /**
@@ -42,14 +101,11 @@ contract AssetRegistry {
         require(to != address(0), "Recipient cannot be zero address");
         require(assets[uuid].owner == address(0), "Asset with this UUID already exists");
 
-        assets[uuid] = Asset({
-            uuid: uuid,
-            owner: to,
-            status: Status.ACTIVE
-        });
+        assets[uuid] = Asset({uuid: uuid, owner: to, status: Status.ACTIVE});
         assetIds.push(uuid);
 
-        emit AssetIssued(uuid, to, block.timestamp);
+        uint64 opId = _record(uuid, OpType.ISSUE, address(0), to);
+        emit AssetIssued(uuid, uuid, to, opId, block.timestamp);
     }
 
     /**
@@ -65,7 +121,8 @@ contract AssetRegistry {
         address previousOwner = asset.owner;
         asset.owner = to;
 
-        emit AssetTransferred(uuid, previousOwner, to, block.timestamp);
+        uint64 opId = _record(uuid, OpType.TRANSFER, previousOwner, to);
+        emit AssetTransferred(uuid, uuid, previousOwner, to, opId, block.timestamp);
     }
 
     /**
@@ -79,7 +136,8 @@ contract AssetRegistry {
 
         asset.status = Status.REDEEMED;
 
-        emit AssetRedeemed(uuid, msg.sender, block.timestamp);
+        uint64 opId = _record(uuid, OpType.REDEEM, msg.sender, address(0));
+        emit AssetRedeemed(uuid, uuid, msg.sender, opId, block.timestamp);
     }
 
     /**
@@ -93,6 +151,13 @@ contract AssetRegistry {
         Asset storage asset = assets[uuid];
         require(asset.owner != address(0), "Asset does not exist");
         return (asset.uuid, asset.owner, asset.status);
+    }
+
+    /**
+     * @notice Read the full chronological history of an asset (R9).
+     */
+    function getHistory(string calldata uuid) external view returns (Operation[] memory) {
+        return histories[uuid];
     }
 
     /**

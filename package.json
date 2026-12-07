@@ -5,6 +5,7 @@
   "scripts": {
     "compile": "hardhat compile",
     "test": "hardhat test",
+    "keygen": "node scripts/keygen.js",
     "setup-demo": "node scripts/setup-demo.js",
     "verify": "node scripts/verify.js",
     "frontend:dev": "npm --prefix frontend run dev",
