@@ -5,6 +5,7 @@ const { ethers } = require("ethers");
 const ROOT_DIR = path.resolve(__dirname, "..");
 require("dotenv").config({ path: path.join(ROOT_DIR, ".env") });
 
+
 const FRONTEND_ENV_PATH = path.join(ROOT_DIR, "frontend", ".env");
 const ARTIFACT_PATH = path.join(
   ROOT_DIR,
