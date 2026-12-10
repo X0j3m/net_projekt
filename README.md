@@ -1,10 +1,10 @@
-# System Zarządzania Cyfrowymi Aktywami (Ścieżka B — Ethereum Sepolia)
+# System Zarządzania Cyfrowymi Aktywami (Ethereum Sepolia)
 
-Kompletny system zarządzania cyfrowymi aktywami (np. biletami na wydarzenia) spełniający wszystkie wymagania **R1–R14** (poziom **5.0**) w oparciu o publiczny blockchain **Ethereum Sepolia (Chain ID: `11155111`)**.
+Kompletny system zarządzania cyfrowymi aktywami w oparciu o publiczny blockchain **Ethereum Sepolia (Chain ID: `11155111`)**.
 
 ---
 
-## Architektura i podział odpowiedzialności (Ścieżka B)
+## Architektura i podział odpowiedzialności
 
 - **Smart Contract ([contracts/AssetRegistry.sol](contracts/AssetRegistry.sol))**:
   - Przechowuje kanoniczny stan aktywów (`uuid`, `owner`, `status: ACTIVE | REDEEMED`).
@@ -134,9 +134,7 @@ Otwórz aplikację w przeglądarce (domyślnie `http://localhost:5173`):
 
 ---
 
-## Scenariusz przejścia testów T1–T14 podczas prezentacji
-
-> **Uwaga:** Podczas prezentacji każda operacja pokazuje wyraźny baner `SUCCESS` lub `REJECTED / FAILED` wraz z powodem i `txHash`.
+## Scenariusz przejścia testów T1–T14
 
 ### Poziom 3.0 (R1–R6)
 - **T1 (Utworzenie aktywa)**: Wybierz rolę `Admin`. W sekcji **ISSUE** wpisz UUID `A1`, odbiorcę `Alice`, kliknij **„Wykonaj ISSUE”** → `SUCCESS`. W sekcji podglądu sprawdź `A1` (`owner = Alice`, `status = ACTIVE`).
