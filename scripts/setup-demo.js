@@ -202,10 +202,10 @@ async function main() {
   for (const user of users) {
     console.log(`  - ${user.name.padEnd(7)} : ${user.address}`);
   }
-  console.log("\nNext: start the frontend (`npm run frontend:dev`); each user loads their own keys/<name>.json in the UI.");
 }
 
 main().catch((err) => {
   console.error("\nSetup failed:", err.message || err);
   process.exit(1);
 });
+

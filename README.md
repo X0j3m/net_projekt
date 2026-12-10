@@ -200,3 +200,4 @@ Otwórz aplikację w przeglądarce (domyślnie `http://localhost:5173`):
   - Tabela pokazuje dla obu niezależnych źródeł (`RPC_PRIMARY`, `RPC_SECONDARY`): numer i **hash bloku sfinalizowanego** oraz **stan `A5` odczytany w tym bloku**.
   - Gdy blok z zatwierdzoną operacją jest sfinalizowany na obu źródłach i oba wskazują tego samego właściciela, pojawia się zielony komunikat **„T14: stan kanoniczny SFINALIZOWANY”** — brak stanu split-brain.
   - Dodatkowo (CLI): `node scripts/verify.js A5 --rpc primary` oraz `node scripts/verify.js A5 --rpc secondary` — sekcja `(finalized)` i `Finalized Block` z hashem.
+

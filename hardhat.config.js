@@ -1,6 +1,7 @@
 require("@nomicfoundation/hardhat-toolbox");
 require("dotenv").config();
 
+
 const RPC_PRIMARY = process.env.RPC_PRIMARY || "https://ethereum-sepolia-rpc.publicnode.com";
 const RPC_SECONDARY = process.env.RPC_SECONDARY || "https://sepolia.drpc.org";
 const DEPLOYER_PRIVATE_KEY = process.env.DEPLOYER_PRIVATE_KEY;
@@ -41,3 +42,4 @@ module.exports = {
     artifacts: "./artifacts",
   },
 };
+

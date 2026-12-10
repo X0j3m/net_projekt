@@ -101,3 +101,4 @@ export interface ConflictExecutionResult {
   primarySnapshot: MultiRpcSnapshot;
   secondarySnapshot: MultiRpcSnapshot;
 }
+

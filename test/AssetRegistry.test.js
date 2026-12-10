@@ -127,3 +127,4 @@ describe("AssetRegistry (R1-R14)", function () {
     expect((await registry.getHistory("A1")).length).to.equal(2);
   });
 });
+

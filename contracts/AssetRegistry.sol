@@ -182,3 +182,4 @@ contract AssetRegistry {
         return assetIds;
     }
 }
+
