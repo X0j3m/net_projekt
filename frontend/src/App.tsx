@@ -570,25 +570,12 @@ export default function App() {
     if (!rawTxHex.trim()) return;
     setBusy(true);
     let rpcLabel = "";
-    try {
+    try { 
       const rpcInfo = await resolveActiveRpc(config, simulateOutage);
       rpcLabel = `${rpcInfo.label} (${rpcInfo.url})`;
       const provider = createProvider(rpcInfo.url, config.chainId);
 
-      // T8: reject re-submission of an already used signed operation before broadcasting
-      const replayReason = await detectReplay(provider, rawTxHex.trim());
-      if (replayReason) {
-        recordResult({
-          status: "REJECTED / FAILED",
-          action: `T8: Ponowne wysłanie tego samego Raw TX (${rawUuid})`,
-          message: replayReason,
-          txHash: rawTxMeta?.txHash,
-          rpcUsed: rpcLabel,
-        });
-        await handleLookupAsset(rawUuid.trim());
-        return;
-      }
-
+      
       const txHash = (await provider.send("eth_sendRawTransaction", [rawTxHex.trim()])) as string;
       const receipt = await provider.waitForTransaction(txHash, 1, 60000);
       if (!receipt || receipt.status !== 1) {
@@ -1412,7 +1399,7 @@ export default function App() {
           </div>
           <div className="row">
             <button type="button" className="danger" onClick={handleT7UnsignedTransfer} disabled={busy}>
-              Wyślij transfer BEZ podpisu Alice (surowy tx z zerowym podpisem)
+              Wyślij transfer BEZ podpisu Alice
             </button>
             <select
               value={t7OtherSigner}
@@ -1625,7 +1612,7 @@ export default function App() {
                       {conflictFinality.winnerBlock !== undefined
                         ? `Operacja zatwierdzona w bloku #${conflictFinality.winnerBlock}, ale blok nie jest jeszcze sfinalizowany na obu źródłach.`
                         : "Żadna z operacji nie jest jeszcze zatwierdzona w bloku."}{" "}
-                      Finalizacja na Sepolii trwa ok. 13–15 minut; stan odświeża się automatycznie co 30 s.
+                      stan odświeża się automatycznie co 30 s.
                     </>
                   )}
                 </div>
